@@ -447,6 +447,7 @@ fn describe(o: &Outcome, opts: &Options, limit: usize, seconds: f64) -> Result<O
     let lists = [&r.added, &r.changed, &r.deleted, &r.changed_there, &r.only_there, &r.files_held_back];
     let truncated = lists.iter().any(|l| l.len() > limit)
         || r.conflicts.len() > limit
+        || r.renamed.len() > limit
         || r.at_risk.commits.len() > limit
         || r.at_risk.uncommitted.len() > limit;
     let restore = r.backup_id.as_ref().map(|id| format!("agentsend restore {id} --path \"{}\"", r.path));
@@ -459,6 +460,7 @@ fn describe(o: &Outcome, opts: &Options, limit: usize, seconds: f64) -> Result<O
             "conflicts": r.conflicts.len(), "changed_there": r.changed_there.len(), "only_there": r.only_there.len(),
         },
         "added": cut(&r.added), "changed": cut(&r.changed), "deleted": cut(&r.deleted),
+        "renamed": r.renamed.iter().take(limit).map(|(a, b)| json!({"from": a, "to": b})).collect::<Vec<_>>(),
         "conflicts": pairs(&r.conflicts, "path", "saved_as"),
         "changed_there": cut(&r.changed_there), "only_there": cut(&r.only_there),
         "held_back": cut(&r.files_held_back), "blocked": reasons(&r.blocked),
@@ -485,6 +487,7 @@ fn describe(o: &Outcome, opts: &Options, limit: usize, seconds: f64) -> Result<O
     section(&title("added"), r.added.clone());
     section(&title("changed"), r.changed.clone());
     section(&title("deleted"), r.deleted.clone());
+    section(&title("renamed"), r.renamed.iter().map(|(a, b)| format!("{a} to {b}")).collect());
     section("Changed on both PCs, both kept", r.conflicts.iter().map(|c| format!("{} (yours: {})", c.path, c.copy)).collect());
     section("Newer there, left alone", r.changed_there.clone());
     section("Only there, left alone", r.only_there.clone());
@@ -512,7 +515,7 @@ fn describe(o: &Outcome, opts: &Options, limit: usize, seconds: f64) -> Result<O
             risk_text(&r.at_risk, shown)
         );
     }
-    let nothing = r.added.is_empty() && r.changed.is_empty() && r.deleted.is_empty() && r.conflicts.is_empty();
+    let nothing = r.added.is_empty() && r.changed.is_empty() && r.deleted.is_empty() && r.conflicts.is_empty() && r.renamed.is_empty();
     t += &if opts.dry_run {
         format!("Dry run: nothing was changed on {} ({}).\n", o.device, r.path)
     } else if nothing {

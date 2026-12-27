@@ -1,5 +1,6 @@
 //! Messages between the two PCs.
 
+use crate::delta::{Piece, Sketch};
 use crate::error::Error;
 use crate::git::RepoState;
 use crate::scan::{FileEntry, Hash};
@@ -7,7 +8,7 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-pub const VERSION: u32 = 3;
+pub const VERSION: u32 = 4;
 
 #[derive(Debug, Serialize, Deserialize)]
 pub enum Request {
@@ -118,6 +119,8 @@ pub enum Reply {
     Parts(Vec<u8>),
     /// Which commits does your history start with?
     Roots,
+    /// Which files the last sync left the same on both PCs.
+    Base,
     Ask(Questions),
     Plan(Box<Plan>),
     Done(Box<Report>, BaseUpdate),
@@ -131,6 +134,8 @@ pub struct Plan {
     pub need: Vec<Hash>,
     /// Large files that arrived in part, and how many bytes they have.
     pub partial: Vec<(Hash, u64)>,
+    /// What the older versions of large files look like, by the new content.
+    pub sketches: Vec<(Hash, Sketch)>,
     /// Commits they already have.
     pub have: Vec<String>,
     /// False when they already have every commit and staged file.
@@ -151,8 +156,8 @@ pub enum Transfer {
     /// Small files, followed by one data frame with their contents joined.
     /// The flag says that `net::pack` compressed it.
     Batch(Vec<(Hash, u32)>, bool),
-    /// The rest of a large file, followed by exactly `1` bytes of data frames.
-    File(Hash, u64),
+    /// How to build the rest of a large file, followed by its new bytes in data frames.
+    File(Hash, Vec<Piece>),
     /// Nothing changed here since the scan. Apply it.
     Commit,
     Cancel(Error),
@@ -171,6 +176,8 @@ pub struct Report {
     pub added: Vec<String>,
     pub changed: Vec<String>,
     pub deleted: Vec<String>,
+    /// Same name except for upper and lower case: old and new.
+    pub renamed: Vec<(String, String)>,
     pub conflicts: Vec<Conflict>,
     pub changed_there: Vec<String>,
     pub only_there: Vec<String>,

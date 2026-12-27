@@ -5,6 +5,7 @@ mod apply;
 mod cli;
 mod client;
 mod config;
+mod delta;
 mod error;
 mod folder;
 mod git;

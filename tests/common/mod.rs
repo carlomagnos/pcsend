@@ -3,20 +3,33 @@
 
 use serde_json::Value;
 use std::io::{BufRead, BufReader};
+use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU16, Ordering};
 use tempfile::TempDir;
 
-static PORT: AtomicU16 = AtomicU16::new(0);
+static PORT: AtomicU16 = AtomicU16::new(1);
+
+/// The first of 100 ports that belong to this test program. Holding the first
+/// one open keeps other test programs away from the rest.
+fn block() -> u16 {
+    static BLOCK: OnceLock<(u16, TcpListener)> = OnceLock::new();
+    let reserve = || {
+        // Stays below the range Windows uses for outgoing connections.
+        let start = std::process::id() % 280;
+        let mut blocks = (0..280).map(|i| 20_000 + ((start + i) % 280) as u16 * 100);
+        blocks.find_map(|p| Some((p, TcpListener::bind(("127.0.0.1", p)).ok()?))).expect("free ports")
+    };
+    BLOCK.get_or_init(reserve).0
+}
 
 fn next_port() -> u16 {
-    // Differs per test program, so they can run at the same time.
-    // Stays below the range Windows uses for outgoing connections.
-    let base = 20_000 + (std::process::id() % 280) as u16 * 100;
     loop {
-        let p = base.wrapping_add(PORT.fetch_add(1, Ordering::SeqCst)).max(1024);
-        if std::net::TcpListener::bind(("127.0.0.1", p)).is_ok() {
+        let p = block() + PORT.fetch_add(1, Ordering::SeqCst) % 100;
+        // The receiver listens on every address, so this has to as well.
+        if TcpListener::bind(("0.0.0.0", p)).is_ok() && p != block() {
             return p;
         }
     }

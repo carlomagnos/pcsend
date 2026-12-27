@@ -295,3 +295,39 @@ fn only_the_last_ten_backups_are_kept() {
         .collect();
     assert_eq!(ids.len(), 10);
 }
+
+fn names(pc: &Pc, folder: &str) -> Vec<String> {
+    let mut all: Vec<String> = std::fs::read_dir(pc.at(folder)).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+    all.retain(|n| !n.starts_with('.'));
+    all.sort();
+    all
+}
+
+#[test]
+fn renames_that_only_change_case_arrive() {
+    let (a, b) = two();
+    std::fs::create_dir_all(a.at("app")).unwrap();
+    a.git("app", &["init", "-q", "-b", "main"]);
+    a.write("app/src/app.ts", "1");
+    a.commit("app", "src/b.ts", "1");
+    a.git("app", &["add", "-A"]);
+    a.git("app", &["commit", "-q", "-m", "all"]);
+    a.sync("app", &b, &[]).ok();
+    a.git("app", &["mv", "src/app.ts", "src/App.ts"]);
+    let v = a.sync("app", &b, &[]).ok();
+    assert_eq!(v["renamed"][0]["to"], "src/App.ts", "{v}");
+    assert_eq!(names(&b, "app/src"), ["App.ts", "b.ts"]);
+    assert_eq!(a.snapshot("app"), b.snapshot("app"));
+    b.run_in(&b.at("app"), &["restore", v["backup_id"].as_str().unwrap()]).ok();
+    assert_eq!(names(&b, "app/src"), ["app.ts", "b.ts"]);
+    assert_eq!(b.git("app", &["status", "--porcelain"]), "");
+
+    // A plain folder has no history that says which name is newer.
+    a.write("plain/read.md", "1");
+    a.sync("plain", &b, &[]).ok();
+    std::fs::rename(a.at("plain/read.md"), a.at("plain/Read.md")).unwrap();
+    a.sync("plain", &b, &[]).ok();
+    assert_eq!(names(&b, "plain"), ["read.md"]);
+    a.sync("plain", &b, &["--overwrite"]).ok();
+    assert_eq!(names(&b, "plain"), ["Read.md"]);
+}

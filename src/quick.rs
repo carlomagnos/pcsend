@@ -32,6 +32,12 @@ pub struct Item {
     pub mtime: Time,
     pub ctime: Time,
     pub kind: Kind,
+    /// Made from the exact path, because the key has no upper case. Set in listings.
+    spelling: u32,
+}
+
+fn spelling(path: &str) -> u32 {
+    path.bytes().fold(0x811c_9dc5, |h, b| (h ^ u32::from(b)).wrapping_mul(0x0100_0193))
 }
 
 /// By `paths::key`, because Git and Windows can disagree on upper and lower case.
@@ -52,7 +58,7 @@ impl Item {
             t if t.is_dir() => Kind::Folder,
             _ => Kind::File,
         };
-        Ok(Item { size: m.len(), mtime: time(m.modified())?, ctime: time(m.created())?, kind })
+        Ok(Item { size: m.len(), mtime: time(m.modified())?, ctime: time(m.created())?, kind, spelling: 0 })
     }
 
     pub fn of(path: &Path) -> std::io::Result<Item> {
@@ -75,7 +81,7 @@ pub struct Walk {
 /// removing one is noticed. Returns nothing if a name is not valid text.
 pub fn walk(root: &Path, skip: &HashSet<String>) -> Option<Walk> {
     type Found = (Vec<(String, Item)>, Time);
-    const MARK: Item = Item { size: 0, mtime: (0, 0), ctime: (0, 0), kind: Kind::Folder };
+    const MARK: Item = Item { size: 0, mtime: (0, 0), ctime: (0, 0), kind: Kind::Folder, spelling: 0 };
     fn folder(root: &Path, rel: &str, skip: &HashSet<String>) -> Option<Found> {
         let (mut found, mut folders, mut newest) = (vec![], vec![], (0, 0));
         for entry in std::fs::read_dir(root.join(rel)).ok()? {
@@ -91,7 +97,7 @@ pub fn walk(root: &Path, skip: &HashSet<String>) -> Option<Walk> {
                 continue;
             }
             // Comes with the listing, so this does not touch the file.
-            let item = Item::new(&entry.metadata().ok()?).ok()?;
+            let item = Item { spelling: spelling(&path), ..Item::new(&entry.metadata().ok()?).ok()? };
             if item.kind == Kind::Folder {
                 if skip.contains(&format!("{key}/")) {
                     if root.join(&path).join(".git").exists() {
@@ -186,7 +192,7 @@ struct View {
     look: Look,
 }
 
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Known {
@@ -329,6 +335,9 @@ fn update(folder: &Folder, git: &Git, view: &View, items: &Listing, hashes: &mut
             return None;
         }
         let Some((path, meta)) = tracked.get(*key) else {
+            if renamed(view, key, item) {
+                return None;
+            }
             if codes.get(*key).is_some_and(|(_, c)| *c != b'?') {
                 // Staged for deletion.
                 return None;
@@ -369,6 +378,11 @@ fn update(folder: &Folder, git: &Git, view: &View, items: &Listing, hashes: &mut
     Some((look, !ask.is_empty()))
 }
 
+/// True if only upper and lower case changed. Our records have the old name.
+fn renamed(view: &View, key: &str, item: Option<&Item>) -> bool {
+    view.files.get(key).zip(item).is_some_and(|(a, b)| a.spelling != b.spelling)
+}
+
 /// Compares a file with its Git object. `None` if only Git can tell.
 fn matches_id(folder: &Folder, path: &str, item: &Item, id: &str, hashes: &mut HashMap<String, Known>) -> Option<bool> {
     if item.kind != Kind::File || item.size > crate::scan::SMALL || id.len() != 40 {
@@ -380,7 +394,7 @@ fn matches_id(folder: &Folder, path: &str, item: &Item, id: &str, hashes: &mut H
     }
     let full = folder.path.join(path);
     let data = std::fs::read(&full).ok()?;
-    if Item::of(&full).ok()? != *item {
+    if Item::of(&full).ok()? != (Item { spelling: 0, ..*item }) {
         return None;
     }
     let blob = crate::gitfiles::blob_id(&data);
@@ -455,7 +469,10 @@ fn after_commit(folder: &Folder, git: &Git, view: &View, items: &Listing, hashes
     let before: HashMap<String, &String> = view.look.others.iter().map(|p| (paths::key(p), p)).collect();
     let mut others: Vec<String> = view.look.others.iter().filter(|p| p.ends_with('/')).cloned().collect();
     let mut ask = HashSet::new();
-    for (key, _) in items.iter().filter(|(k, i)| i.kind != Kind::Folder && !keys.contains(*k)) {
+    for (key, item) in items.iter().filter(|(k, i)| i.kind != Kind::Folder && !keys.contains(*k)) {
+        if renamed(view, key, Some(item)) {
+            return None;
+        }
         match before.get(key) {
             Some(p) => others.push(p.to_string()),
             None => drop(ask.insert(key.as_str())),
@@ -563,28 +580,62 @@ pub fn look(folder: &Folder, git: &Git) -> Result<Now> {
             (s.files, s.remotes)
         }
     };
-    let stamp = GitStamp::read(&git.dir(), &settings);
+    let mut tries = 0;
+    loop {
+        let start = clock();
+        let (mut look, seen) = full_look(folder, git, &settings)?;
+        look.remotes = remotes.clone();
+        // A file that was moved away or back while Git looked keeps its old
+        // time, so only comparing both lists can show it.
+        tries += 1;
+        if !seen.complete && tries < 4 {
+            std::thread::sleep(std::time::Duration::from_millis(30 * tries));
+            continue;
+        }
+        let Seen { stamp, skip, listing, complete, newest } = seen;
+        // Anything newer could have changed after Git looked at it.
+        if complete && newest.is_some_and(|n| settled(n, start)) && stamp.settled(start) {
+            memory.view = Some(View { stamp: stamp.clone(), files: listing.clone(), skip: skip.clone(), settings, look: look.clone() });
+        }
+        return Ok(Now { look, listing, stamp, skip, memory, changed: true, start });
+    }
+}
+
+struct Seen {
+    stamp: GitStamp,
+    skip: HashSet<String>,
+    listing: Listing,
+    /// Git and the listing agree on which files exist.
+    complete: bool,
+    /// Latest change, if the folder could be listed at once.
+    newest: Option<Time>,
+}
+
+/// Asks Git about everything.
+fn full_look(folder: &Folder, git: &Git, settings: &[PathBuf]) -> Result<(Look, Seen)> {
+    let stamp = GitStamp::read(&git.dir(), settings);
     let mut look = git.look()?;
-    look.remotes = remotes;
     // Ignored folders are not entered, unless Git tracks something inside.
     let tracked: HashSet<String> = look.tracked.iter().flat_map(|(p, _)| p.match_indices('/').map(|(i, _)| paths::key(&p[..=i]))).collect();
     let nested = look.others.iter().filter(|p| p.ends_with('/')).cloned();
+    let ignored_rules: HashSet<String> = look.ignored.iter().map(|p| paths::key(p)).filter(|k| is_rule(k)).collect();
     let skip: HashSet<String> =
         look.ignored.drain(..).chain(nested).map(|p| paths::key(&p)).filter(|p| !tracked.contains(p) && !is_rule(p)).collect();
     let found = walk(&folder.path, &skip);
     let Some(found) = found else {
         // Without a listing, every file is checked one by one.
         let listing = one_by_one(folder, &look);
-        return Ok(Now { look, listing, stamp, skip, memory, changed: true, start });
+        return Ok((look, Seen { stamp, skip, listing, complete: true, newest: None }));
     };
-    // Anything newer could have changed after Git looked at it.
     let known: HashSet<String> = look.tracked.iter().map(|(p, _)| p).chain(&look.others).map(|p| paths::key(p)).collect();
-    let explained = |k: &str, i: &Item| i.kind != Kind::File || is_rule(k) || known.contains(k);
-    if settled(found.newest, start) && stamp.settled(start) && found.items.iter().all(|(k, i)| explained(k, i)) {
-        let view = View { stamp: stamp.clone(), files: found.items.clone(), skip: skip.clone(), settings, look: look.clone() };
-        memory.view = Some(view);
-    }
-    Ok(Now { look, listing: found.items, stamp, skip, memory, changed: true, start })
+    let explained = |k: &str, i: &Item| i.kind != Kind::File || known.contains(k) || ignored_rules.contains(k) || k.ends_with("/.git");
+    let missing: HashSet<&str> =
+        look.changes.iter().filter(|(c, _)| c.ends_with('D')).map(|(_, p)| p).chain(&look.unwatched).map(String::as_str).collect();
+    let tracked = look.tracked.iter().filter(|(_, nested)| !nested).map(|(p, _)| p);
+    let mut expected = tracked.chain(look.others.iter().filter(|p| !p.ends_with('/')));
+    let complete = found.items.iter().all(|(k, i)| explained(k, i))
+        && expected.all(|p| missing.contains(p.as_str()) || found.items.contains_key(&paths::key(p)));
+    Ok((look, Seen { stamp, skip, listing: found.items, complete, newest: Some(found.newest) }))
 }
 
 fn one_by_one(folder: &Folder, look: &Look) -> Listing {

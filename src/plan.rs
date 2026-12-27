@@ -100,6 +100,17 @@ pub fn files(ours: &Files, theirs: &Files, rules: &FileRules) -> FilePlan {
     plan
 }
 
+/// Files whose names differ only in upper and lower case, as theirs and ours.
+///
+/// Without Git there is no telling which name is newer, so only a mirror
+/// changes it. In a repo, theirs follows ours together with the staged files.
+pub fn renames(ours: &Files, theirs: &Files, overwrite: bool, follows_index: bool) -> Vec<(String, String)> {
+    let both = ours.iter().filter_map(|(k, f)| Some((theirs.get(k)?, f)));
+    both.filter(|(g, f)| g.path != f.path && (overwrite || (follows_index && f.tracked)))
+        .map(|(g, f)| (g.path.clone(), f.path.clone()))
+        .collect()
+}
+
 fn conflict(plan: &mut FilePlan, f: &FileEntry, theirs: &Files, our_name: &str) {
     for n in 1.. {
         let copy = paths::conflict_name(&f.path, our_name, n);
@@ -303,6 +314,14 @@ mod tests {
         assert_eq!(p.conflicts.len(), 1);
         let p = run(&[f("a", 1, true)], &[f("a", 2, true)], &[], Some(Relation::TheirsNewer), false);
         assert_eq!(p.changed_there, ["a"]);
+    }
+
+    #[test]
+    fn case_changes_need_a_direction() {
+        let (a, b) = (set(&[f("App.ts", 1, true), f("New.ts", 1, false)]), set(&[f("app.ts", 1, true), f("new.ts", 1, false)]));
+        assert_eq!(renames(&a, &b, true, false).len(), 2);
+        assert_eq!(renames(&a, &b, false, true), [("app.ts".to_string(), "App.ts".to_string())]);
+        assert!(renames(&a, &b, false, false).is_empty());
     }
 
     #[test]

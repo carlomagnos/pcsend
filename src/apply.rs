@@ -12,7 +12,7 @@ use crate::quick::{self, Item, Now, Time};
 use crate::scan::{self, FileEntry, Hash, hash_file, hex};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -35,6 +35,9 @@ pub struct Backup {
     /// False while changes are being applied.
     pub done: bool,
     pub files: Vec<Change>,
+    /// Files that only changed between upper and lower case: old and new name.
+    #[serde(default)]
+    pub renamed: Vec<(String, String)>,
     pub git: Option<(RepoState, RepoState)>,
 }
 
@@ -186,6 +189,8 @@ pub struct Facts<'a> {
     pub fresh: bool,
     /// Size and time of files whose content will match the staged version.
     pub matching: HashMap<String, (u64, Time)>,
+    /// Names to change between upper and lower case: old and new.
+    pub renamed: Vec<(String, String)>,
 }
 
 impl Facts<'_> {
@@ -299,6 +304,7 @@ impl Backup {
     /// True if undoing this would bring something back or move something.
     fn matters(&self) -> bool {
         self.files.iter().any(|c| c.before.is_some())
+            || !self.renamed.is_empty()
             || self.git.as_ref().is_some_and(|(b, a)| {
                 let was_empty = b.head.commit().is_none() && b.refs.is_empty() && b.index.is_empty();
                 (!was_empty && b.head != a.head)
@@ -439,6 +445,7 @@ pub fn apply(
                 Change { path: op.path().into(), before: before.map(|f| hex(&f.hash)), after: after.map(|f| hex(&f.hash)) }
             })
             .collect(),
+        renamed: facts.renamed.clone(),
         git: repo.map(|(a, b)| (a.clone(), b.clone())),
     };
     std::fs::create_dir_all(backup.dir(folder).join("files")).context("cannot create the backup")?;
@@ -544,6 +551,7 @@ fn change(
             move_new(&from, &to).map_err(|e| busy(f, e))
         })?;
     }
+    set_case(root, facts.renamed.iter().map(|(_, new)| new));
     #[cfg(debug_assertions)]
     crash_point("files");
     if let Some((before, after)) = repo {
@@ -566,6 +574,29 @@ fn crash_point(name: &str) {
 pub fn is_empty(root: &Path) -> bool {
     std::fs::read_dir(root)
         .is_ok_and(|d| d.flatten().all(|e| e.file_name().eq_ignore_ascii_case(".git") || e.file_name().eq_ignore_ascii_case(".agentsend")))
+}
+
+/// Gives files and their folders these exact names, where only upper and lower
+/// case differ. Windows finds them either way, so not being able to is harmless.
+fn set_case<'a>(root: &Path, paths: impl Iterator<Item = &'a String>) {
+    // By depth, so a folder is renamed before what is inside.
+    let mut folders: BTreeMap<(usize, &str), HashMap<String, &str>> = BTreeMap::new();
+    for path in paths.filter(|p| paths::join(root, p).is_ok()) {
+        let mut start = 0;
+        for (depth, name) in path.split('/').enumerate() {
+            folders.entry((depth, path[..start].trim_end_matches('/'))).or_default().insert(paths::key(name), name);
+            start += name.len() + 1;
+        }
+    }
+    for ((_, folder), names) in folders {
+        let dir = root.join(folder);
+        for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let Ok(now) = e.file_name().into_string() else { continue };
+            if let Some(name) = names.get(&paths::key(&now)).filter(|n| **n != now) {
+                let _ = move_new(&e.path(), &dir.join(name));
+            }
+        }
+    }
 }
 
 fn remove_empty_tree(dir: &Path) {
@@ -605,6 +636,7 @@ fn rollback(folder: &Folder, git: &Git, backup: &Backup) -> Result<()> {
             move_new(&old, &at).context(format!("cannot put back {}", c.path))?;
         }
     }
+    set_case(&folder.path, backup.renamed.iter().map(|(old, _)| old));
     if let Some((before, _)) = &backup.git {
         let current = git.state()?;
         if current != *before {
@@ -723,13 +755,19 @@ pub fn restore(folder: &Folder, git: &Git, id: &str) -> Result<Restored> {
         None => None,
     };
     let pair = repo.as_ref().map(|(a, b)| (a, b));
-    out.undo_id = apply(folder, git, &ops, pair, &staging, &format!("restore {id}"), &Facts::default())?;
+    let renamed = backup.renamed.iter().map(|(old, new)| (new.clone(), old.clone())).collect();
+    let facts = Facts { renamed, ..Facts::default() };
+    out.undo_id = apply(folder, git, &ops, pair, &staging, &format!("restore {id}"), &facts)?;
     staging.clear();
     // The next sync must compare again instead of trusting what it last saw.
     let mut state = folder.state()?;
-    for peer in state.peers.values_mut() {
-        for c in &backup.files {
-            peer.base.remove(&paths::key(&c.path));
+    for c in &backup.files {
+        // Removing a conflict copy is not the same as merging it.
+        let original = state.conflicts.get(&c.path).cloned();
+        for peer in state.peers.values_mut() {
+            for path in [Some(&c.path), original.as_ref()].into_iter().flatten() {
+                peer.base.remove(&paths::key(path));
+            }
         }
     }
     folder.save_state(&state)?;
@@ -739,6 +777,25 @@ pub fn restore(folder: &Folder, git: &Git, id: &str) -> Result<Restored> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn case_changes_reach_folders_and_files() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("src/inner")).unwrap();
+        std::fs::write(dir.path().join("src/inner/app.ts"), "1").unwrap();
+        std::fs::write(dir.path().join("src/other.ts"), "2").unwrap();
+        set_case(dir.path(), ["Src/Inner/App.ts".to_string(), "missing/x".into()].iter());
+        let names = |p: &str| -> Vec<String> {
+            let mut all: Vec<_> =
+                std::fs::read_dir(dir.path().join(p)).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+            all.sort();
+            all
+        };
+        assert_eq!(
+            (names(""), names("Src"), names("Src/Inner")),
+            (vec!["Src".into()], vec!["Inner".into(), "other.ts".into()], vec!["App.ts".into()])
+        );
+    }
 
     #[test]
     fn move_new_never_replaces() {

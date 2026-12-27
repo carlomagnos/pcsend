@@ -83,6 +83,7 @@ Files already tracked by Git do sync even if they look like secrets, with a warn
 1. The sender lists and hashes its files with BLAKE3. Hashes are remembered, and reused while a file's size and time stay the same.
 2. Both PCs split their file list into 256 parts and compare a digest of each. Only parts that differ are sent. The receiver answers with a plan.
 3. Only missing content is sent, compressed when that helps. Small files travel in batches. Content the receiver already has under another name is copied locally.
+   For a newer version of a file over 1 MB, the receiver first describes the pieces of its old version. Both versions are cut where their content says so, so an insertion only changes the pieces around it. Only pieces the receiver lacks are sent.
 4. Files are staged and verified. An interrupted sync keeps finished files, so the next run continues from there. A file over 1 MB that was cut off continues from where it stopped, and its whole content is verified at the end.
 5. If anything changed on either PC in the meantime, nothing is applied.
 
@@ -97,6 +98,24 @@ Starting Git and opening files are the slow parts on Windows, so a sync avoids b
 
 None of this decides what is safe to replace. Just before applying, both PCs check again that nothing changed. In test builds, every answer from `quick.rs` is compared with real Git (`AGENTSEND_TEST_COMPARE`), and `tests/speed.rs` runs it through 30 kinds of change.
 
+## Undoing and conflicts
+
+- After a restore, that sync no longer counts as something both PCs agreed on. If the undone version is synced back, the other PC's newer work is kept as a conflict instead of being replaced.
+- Undoing a sync that saved a conflict copy opens the conflict again.
+- A name that only changes upper or lower case follows Git's staged files in a repo. In a plain folder nothing says which name is newer, so only `--overwrite` changes it.
+
+## Random test
+
+`tests/random.rs` edits, renames, commits, merges and syncs at random on two simulated PCs. After every sync it checks, among other things, that:
+
+- no content or commit disappears from the other PC unless the sending PC had it or a mirror was asked for
+- ignored files and secrets stay where they are
+- everything that did not arrive is mentioned
+- a dry run changes nothing and predicts the real run
+- a restore brings back exactly what was there
+
+A failure prints its seed and every step, and can be repeated with `AGENTSEND_TEST_SEED`.
+
 ## Module map
 
 | File | Responsibility |
@@ -108,6 +127,7 @@ None of this decides what is safe to replace. Just before applying, both PCs che
 | `proto.rs` | Messages |
 | `scan.rs`, `paths.rs` | Listing, ignore and secret rules, safe paths |
 | `git.rs` | Every call to Git |
+| `delta.rs` | Finds the changed pieces of large files |
 | `quick.rs` | Notices changes without starting Git |
 | `gitfiles.rs` | Reads and writes Git's own files |
 | `plan.rs` | The rules above, as pure functions |

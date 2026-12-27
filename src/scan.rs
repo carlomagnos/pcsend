@@ -128,7 +128,7 @@ pub fn scan(folder: &Folder, now: &mut Now, state: &State, sending: bool, save: 
                 return Found::Secret(path.into());
             }
             if sending && !tracked && state.conflicts.contains_key(path) {
-                return Found::Nothing;
+                return skip("your copy from a conflict. It stays on this PC until you merge and delete it");
             }
             let before = item.stamp();
             let read = || -> std::io::Result<Option<Content>> {

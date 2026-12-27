@@ -1,6 +1,7 @@
 //! The sending side of a sync.
 
 use crate::config::Config;
+use crate::delta::{self, Piece};
 use crate::error::{Context, Error, Kind, Result, err};
 use crate::folder::Folder;
 use crate::git::{Git, RepoState, index_entries};
@@ -12,7 +13,7 @@ use crate::scan::{self, FileEntry, Hash, SMALL, Scan};
 use crate::{apply, paths};
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
-use std::io::{Read, Seek, SeekFrom};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Child;
 use std::sync::mpsc;
@@ -101,6 +102,7 @@ pub fn sync(config: &Config, opts: &Options, warn: impl FnOnce(&Report)) -> Resu
                 conn.send(&send)?
             }
             Reply::Roots => conn.send(&git.roots()?)?,
+            Reply::Base => conn.send(&state.peers.get(&peer.id).map(|p| p.base.keys().collect::<Vec<_>>()).unwrap_or_default())?,
             Reply::Ask(q) => break q,
             Reply::Failed(e) => return Err(there(e)),
             _ => return err(Kind::Rejected, "unexpected answer"),
@@ -317,19 +319,25 @@ fn send_files(conn: &mut Conn, root: &Path, scan: &Scan, plan: &Plan) -> Result<
     for f in large {
         // Continues where an interrupted sync stopped.
         let have = plan.partial.iter().find(|(h, n)| *h == f.hash && *n < f.size).map_or(0, |(_, n)| *n);
-        conn.queue(&Transfer::File(f.hash, f.size - have))?;
+        let (pieces, send) = match plan.sketches.iter().find(|(h, _)| *h == f.hash) {
+            Some((_, old)) => delta::pieces(&root.join(&f.path), have, f.size, old).map_err(|_| changed(f))?,
+            None => (vec![Piece::New(f.size - have)], vec![(have, f.size - have)]),
+        };
+        conn.queue(&Transfer::File(f.hash, pieces))?;
+        // A frame never crosses from one range into the next.
+        let blocks =
+            send.into_iter().flat_map(|(at, len)| (0..len).step_by(CHUNK).map(move |i| (at + i, (len - i).min(CHUNK as u64) as usize)));
+        let blocks: Vec<(u64, usize)> = blocks.collect();
         ahead(
             |out| {
                 let read = || -> Result<()> {
-                    let mut file = std::fs::File::open(root.join(&f.path)).map_err(|_| changed(f))?;
-                    file.seek(SeekFrom::Start(have)).map_err(|_| changed(f))?;
-                    let (mut left, mut compress) = (f.size - have, true);
-                    while left > 0 {
+                    let file = std::fs::File::open(root.join(&f.path)).map_err(|_| changed(f))?;
+                    let mut compress = true;
+                    for some in blocks.chunks(8) {
                         let mut chunks = vec![];
-                        while left > 0 && chunks.len() < 8 {
-                            let mut buf = vec![0u8; left.min(CHUNK as u64) as usize];
-                            file.read_exact(&mut buf).map_err(|_| changed(f))?;
-                            left -= buf.len() as u64;
+                        for (at, len) in some {
+                            let mut buf = vec![0u8; *len];
+                            delta::read_at(&file, *at, &mut buf).map_err(|_| changed(f))?;
                             chunks.push(buf);
                         }
                         // Videos and archives do not get smaller, so stop trying.

@@ -264,6 +264,51 @@ fn locked_file_there_changes_nothing() {
 }
 
 #[test]
+fn undoing_a_sync_does_not_undo_it_on_the_other_pc() {
+    let (a, b) = two();
+    a.write("app/a.txt", "old");
+    a.sync("app", &b, &[]).ok();
+    a.write("app/a.txt", "new work");
+    let v = a.sync("app", &b, &[]).ok();
+    b.run_in(&b.at("app"), &["restore", v["backup_id"].as_str().unwrap()]).ok();
+    b.sync("app", &a, &[]).code(20);
+    assert_eq!(a.read("app/a.txt"), "new work");
+    assert_eq!(a.read("app/a.from-laptop.txt"), "old");
+}
+
+#[test]
+fn undoing_a_conflict_does_not_settle_it() {
+    let (a, b) = two();
+    a.write("app/a.txt", "start");
+    a.write("app/b.txt", "start");
+    a.sync("app", &b, &[]).ok();
+    a.write("app/a.txt", "from a");
+    b.write("app/a.txt", "from b");
+    // Replacing a file makes the backup.
+    b.write("app/b.txt", "changed");
+    let v = b.sync("app", &a, &[]).code(20);
+    assert!(a.has("app/a.from-laptop.txt"));
+    a.run_in(&a.at("app"), &["restore", v["backup_id"].as_str().unwrap()]).ok();
+    assert!(!a.has("app/a.from-laptop.txt"));
+    a.sync("app", &b, &[]).code(20);
+    assert_eq!(b.read("app/a.txt"), "from b");
+}
+
+#[test]
+fn only_the_changed_part_of_a_large_file_is_sent() {
+    let (a, b) = two();
+    let mut content = noise(5, 30_000_000);
+    a.write("app/big.bin", &content);
+    a.sync("app", &b, &[]).ok();
+    content[10_000_000] ^= 1;
+    content.splice(20_000_000..20_000_000, *b"inserted");
+    a.write("app/big.bin", &content);
+    let v = a.sync("app", &b, &[]).ok();
+    assert!(v["bytes_sent"].as_u64().unwrap() < 1_000_000, "{v}");
+    assert!(std::fs::read(b.at("app/big.bin")).unwrap() == content);
+}
+
+#[test]
 fn half_sent_large_file_continues() {
     let (a, mut b) = two();
     const SIZE: usize = 250_000_000;
