@@ -1,0 +1,7 @@
+[target.x86_64-pc-windows-msvc]
+rustflags = [
+    # Builds one file that runs without the Microsoft C++ runtime installed.
+    "-C", "target-feature=+crt-static",
+    # Rules out the AVX-512 code affected by RUSTSEC-2026-0620. Stable Rust never uses it.
+    "--cfg", "curve25519_dalek_backend=\"serial\"",
+]

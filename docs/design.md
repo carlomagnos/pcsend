@@ -1,0 +1,109 @@
+# agentsend v1 design
+
+agentsend syncs one folder or Git repo from this PC to another PC you own, over LAN or Tailscale. It is made to be driven by scripts and AI agents, so every command is non-interactive, prints JSON on request, and has clear exit codes.
+
+## Scope
+
+In v1: `pair`, `receive`, `sync`, `sync --overwrite`, `--dry-run`, `restore`, and JSON output, on 64-bit Windows.
+
+Not in v1: two-way sync in one command, submodules, linked worktrees on the receiving PC, shallow or partial clones, empty folders, macOS and Linux.
+
+## Approaches considered
+
+| Option | Trade-off | Result |
+|---|---|---|
+| Git moves history, agentsend moves working files | Branches, stashes and uncommitted work arrive safely. Both PCs need Git. | **Chosen** |
+| Copy `.git` like any folder | Simple, but corrupts the repo when both PCs have new commits. | Rejected |
+| Git only | Uncommitted work would need temporary commits. | Rejected |
+
+TCP with TLS 1.3 was chosen over QUIC because it uses less CPU on a fast LAN.
+
+## Rules
+
+### Sync, file by file
+
+"Last" is the content both PCs had after the previous sync between them.
+
+| Situation | Result |
+|---|---|
+| Only here | Added there |
+| Only there | Kept and reported |
+| Same content | Nothing |
+| Changed only here | Replaced there, old version backed up |
+| Changed only there | Kept and reported |
+| Changed on both, or differs with no history to explain it | Theirs is kept. Ours is saved beside it as `name.from-<pc>.ext` |
+
+In a repo, commits also explain a difference. If the other PC's file is committed and unmodified, and its commit is already part of our history, our version is newer.
+
+### Sync, Git history
+
+- Missing branches, tags and stashes are added.
+- A branch that is behind is moved forward.
+- If both PCs have new commits on a branch, ours arrives as `agentsend/<pc>/<branch>`. If that is the current branch, the other PC's working files are left alone.
+- If the other PC's current commit is part of ours, it follows our current branch, commit and staged changes.
+
+### Overwrite
+
+The other folder becomes an exact mirror: files, branches, tags, stashes, current branch and staged changes. Before that:
+
+1. Work that exists only on the other PC is listed as `at_risk`: commits, branches, stashes and uncommitted changes. This is shown by `--dry-run`, and printed before a real run changes anything.
+2. All new data is received and verified.
+3. Everything that will be replaced or deleted is backed up.
+
+### Never touched
+
+- Files ignored on either PC
+- Untracked files whose names look like secrets, such as `.env` or private keys
+- `.git/config` and `.git/hooks`, which can run commands or hold passwords
+- Anything outside `<root>\<folder name>` on the receiving PC, apart from agentsend's own settings
+
+Files already tracked by Git do sync even if they look like secrets, with a warning, because they are part of the history.
+
+### Backup and restore
+
+- A backup is made whenever a sync replaces or deletes something, in either mode.
+- It lives in `.git/agentsend/backups/<id>` in a repo, or `.agentsend/backups/<id>` in a plain folder. The last 10 are kept.
+- Old commits, stashes and staged content are held by refs under `refs/agentsend/backup/<id>/`, so `git gc` cannot remove them.
+- `restore <id>` puts back files, branches, tags, stashes, current branch and staged changes. It backs up the current state first, so a restore can be undone.
+- If a sync fails or the PC loses power while applying changes, the backup is used to roll back.
+
+## Connection
+
+- Each PC has its own key, protected with Windows DPAPI. Both sides must present a key saved while pairing.
+- Pairing uses a 6-digit code that works once, for 2 minutes and 3 attempts. SPAKE2 turns it into a shared secret tied to the TLS session, so the code cannot be guessed offline or intercepted.
+- Order: saved LAN addresses, then mDNS discovery, then Tailscale.
+- Only private, link-local and Tailscale addresses are accepted.
+
+## Transfer
+
+1. The sender lists and hashes its files with BLAKE3. Hashes are remembered, and reused while a file's size and time stay the same.
+2. The receiver compares them with its own files and answers with a plan.
+3. Only missing content is sent. Content the receiver already has under another name is copied locally.
+4. Files are staged and verified. An interrupted sync keeps finished files, so the next run continues from there. A file cut off halfway is sent again.
+5. If anything changed on either PC in the meantime, nothing is applied.
+
+## Module map
+
+| File | Responsibility |
+|---|---|
+| `cli.rs`, `main.rs` | Arguments, output, exit codes |
+| `config.rs` | Settings, identity, paired PCs |
+| `tls.rs`, `net.rs` | Encryption, finding and connecting to a PC |
+| `pair.rs` | Pairing |
+| `proto.rs` | Messages |
+| `scan.rs`, `paths.rs` | Listing, ignore and secret rules, safe paths |
+| `git.rs` | Every call to Git |
+| `plan.rs` | The rules above, as pure functions |
+| `client.rs`, `server.rs` | The two sides of a sync |
+| `apply.rs` | Backup, apply, rollback, restore |
+| `service.rs` | Background receiver, firewall, start at login |
+
+## Build plan
+
+1. Paths, plan rules and secret names, with unit tests
+2. Identity, TLS and pairing: right, wrong and expired codes, unpaired PCs refused
+3. Folder sync: every row of the table, ignored files, secrets, interrupted transfers
+4. Repo sync: branches, stashes, staged changes, diverged history
+5. Overwrite: `at_risk`, backup, rollback and restore, including branches after `git gc`
+6. README, license, CI, release build, two-PC test steps
+7. Secret scan, then a private GitHub repo

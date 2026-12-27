@@ -1,0 +1,15 @@
+/target/
+
+# Local settings and secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.pfx
+
+# Editors and tools
+.vscode/
+.idea/
+.claude/
+*.log

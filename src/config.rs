@@ -1,0 +1,181 @@
+//! Settings, this PC's identity and the list of paired PCs.
+
+use crate::error::{Context, Error, Kind, Result, err};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use std::path::{Path, PathBuf};
+
+pub const DEFAULT_PORT: u16 = 47810;
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Settings {
+    pub name: Option<String>,
+    pub root: Option<PathBuf>,
+    pub port: Option<u16>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Peer {
+    pub id: String,
+    pub name: String,
+    pub fingerprint: String,
+    /// `ip:port`, the address that worked last comes first.
+    pub addresses: Vec<String>,
+}
+
+pub struct Identity {
+    pub cert: Vec<u8>,
+    pub key: Vec<u8>,
+    pub fingerprint: String,
+}
+
+pub struct Config {
+    pub home: PathBuf,
+}
+
+pub fn fingerprint(cert: &[u8]) -> String {
+    blake3::hash(cert).to_hex().to_string()
+}
+
+pub fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
+    let tmp = path.with_extension(format!("tmp{}", std::process::id()));
+    std::fs::write(&tmp, data).context(format!("cannot write {}", tmp.display()))?;
+    std::fs::rename(&tmp, path).context(format!("cannot write {}", path.display()))
+}
+
+impl Config {
+    pub fn open() -> Result<Self> {
+        let home = match std::env::var_os("AGENTSEND_HOME") {
+            Some(h) => PathBuf::from(h),
+            None => PathBuf::from(std::env::var_os("USERPROFILE").ok_or_else(|| Error::new(Kind::Setup, "USERPROFILE is not set"))?)
+                .join(".agentsend"),
+        };
+        std::fs::create_dir_all(&home).context(format!("cannot create {}", home.display()))?;
+        Ok(Config { home })
+    }
+
+    fn load<T: DeserializeOwned + Default>(&self, file: &str) -> Result<T> {
+        let path = self.home.join(file);
+        match std::fs::read(&path) {
+            Ok(data) => serde_json::from_slice(&data).map_err(|e| Error::new(Kind::Setup, format!("{} is damaged: {e}", path.display()))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(T::default()),
+            Err(e) => Err(e).context(format!("cannot read {}", path.display())),
+        }
+    }
+
+    fn save<T: Serialize>(&self, file: &str, value: &T) -> Result<()> {
+        let data = serde_json::to_vec_pretty(value).expect("settings always serialize");
+        write_atomic(&self.home.join(file), &data)
+    }
+
+    pub fn settings(&self) -> Result<Settings> {
+        self.load("settings.json")
+    }
+
+    pub fn save_settings(&self, s: &Settings) -> Result<()> {
+        self.save("settings.json", s)
+    }
+
+    pub fn name(&self) -> Result<String> {
+        let name = self.settings()?.name.or_else(|| std::env::var("COMPUTERNAME").ok()).unwrap_or_default();
+        Ok(crate::paths::clean_pc_name(&name))
+    }
+
+    pub fn port(&self) -> Result<u16> {
+        Ok(self.settings()?.port.unwrap_or(DEFAULT_PORT))
+    }
+
+    pub fn peers(&self) -> Result<Vec<Peer>> {
+        self.load("peers.json")
+    }
+
+    pub fn save_peers(&self, peers: &[Peer]) -> Result<()> {
+        self.save("peers.json", &peers)
+    }
+
+    pub fn add_peer(&self, mut peer: Peer) -> Result<Peer> {
+        let mut peers = self.peers()?;
+        peers.retain(|p| p.id != peer.id);
+        let base = peer.name.clone();
+        let mut n = 2;
+        while peers.iter().any(|p| p.name == peer.name) {
+            peer.name = format!("{base}-{n}");
+            n += 1;
+        }
+        peers.push(peer.clone());
+        self.save_peers(&peers)?;
+        Ok(peer)
+    }
+
+    pub fn find_peer(&self, wanted: &str) -> Result<Peer> {
+        let peers = self.peers()?;
+        let lower = wanted.to_lowercase();
+        match peers.iter().find(|p| p.name.to_lowercase() == lower || p.id == lower) {
+            Some(p) => Ok(p.clone()),
+            None => {
+                let names: Vec<_> = peers.iter().map(|p| p.name.as_str()).collect();
+                let known = if names.is_empty() { "none".into() } else { names.join(", ") };
+                err(Kind::NotPaired, format!("{wanted:?} is not paired. Paired PCs: {known}"))
+            }
+        }
+    }
+
+    /// Moves an address that worked to the front.
+    pub fn remember_address(&self, id: &str, address: &str) -> Result<()> {
+        let mut peers = self.peers()?;
+        if let Some(p) = peers.iter_mut().find(|p| p.id == id) {
+            if p.addresses.first().map(String::as_str) == Some(address) {
+                return Ok(());
+            }
+            p.addresses.retain(|a| a != address);
+            p.addresses.insert(0, address.into());
+            p.addresses.truncate(8);
+            self.save_peers(&peers)?;
+        }
+        Ok(())
+    }
+
+    /// Loads this PC's key, creating it on first use.
+    pub fn identity(&self) -> Result<Identity> {
+        let (cert_path, key_path) = (self.home.join("cert.der"), self.home.join("key.dpapi"));
+        if !key_path.exists() {
+            let fail = |e: rcgen::Error| Error::new(Kind::Internal, format!("cannot create key: {e}"));
+            let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).map_err(fail)?;
+            let cert = rcgen::CertificateParams::new(vec!["agentsend".to_string()]).and_then(|p| p.self_signed(&key)).map_err(fail)?;
+            write_atomic(&cert_path, cert.der())?;
+            write_atomic(&key_path, &dpapi(&key.serialize_der(), true)?)?;
+        }
+        let cert = std::fs::read(&cert_path).context("cannot read this PC's certificate")?;
+        let key = dpapi(&std::fs::read(&key_path).context("cannot read this PC's key")?, false)?;
+        Ok(Identity { fingerprint: fingerprint(&cert), cert, key })
+    }
+}
+
+/// Encrypts or decrypts with a key only the current Windows user has.
+fn dpapi(data: &[u8], protect: bool) -> Result<Vec<u8>> {
+    use std::ptr::{null, null_mut};
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Cryptography::*;
+    let input = CRYPT_INTEGER_BLOB { cbData: data.len() as u32, pbData: data.as_ptr() as *mut u8 };
+    let mut out = CRYPT_INTEGER_BLOB { cbData: 0, pbData: null_mut() };
+    // SAFETY: both blobs outlive the call; Windows allocates `out`, which is copied and then freed.
+    unsafe {
+        let ok = if protect {
+            CryptProtectData(&input, null(), null(), null(), null(), CRYPTPROTECT_UI_FORBIDDEN, &mut out)
+        } else {
+            CryptUnprotectData(&input, null_mut(), null(), null(), null(), CRYPTPROTECT_UI_FORBIDDEN, &mut out)
+        };
+        if ok == 0 {
+            let e = std::io::Error::last_os_error();
+            return err(Kind::Setup, format!("Windows could not protect or read this PC's key: {e}"));
+        }
+        let result = std::slice::from_raw_parts(out.pbData, out.cbData as usize).to_vec();
+        LocalFree(out.pbData as _);
+        Ok(result)
+    }
+}
+
+pub fn random_hex(bytes: usize) -> String {
+    let mut buf = vec![0u8; bytes];
+    getrandom::fill(&mut buf).expect("Windows random generator failed");
+    buf.iter().map(|b| format!("{b:02x}")).collect()
+}

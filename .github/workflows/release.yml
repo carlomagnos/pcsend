@@ -1,0 +1,47 @@
+name: Release
+
+# Push a tag such as v0.1.0 to build a draft release.
+# Run it by hand to only build the program.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - name: Check that the tag matches Cargo.toml
+        if: github.ref_type == 'tag'
+        shell: pwsh
+        run: |
+          $version = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages[0].version
+          if ("v$version" -ne $env:GITHUB_REF_NAME) { throw "Cargo.toml says $version" }
+      - run: cargo test --locked
+      - run: cargo build --release --locked
+      - name: Package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory dist | Out-Null
+          $zip = "agentsend-windows-x64.zip"
+          Compress-Archive target/release/agentsend.exe, README.md, LICENSE "dist/$zip"
+          $hash = (Get-FileHash "dist/$zip" -Algorithm SHA256).Hash.ToLower()
+          "$hash  $zip" | Set-Content "dist/$zip.sha256"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: agentsend-windows-x64
+          path: dist/
+      - name: Create a draft release
+        if: github.ref_type == 'tag'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create $env:GITHUB_REF_NAME (Get-ChildItem dist/*).FullName --draft --verify-tag --title $env:GITHUB_REF_NAME --generate-notes

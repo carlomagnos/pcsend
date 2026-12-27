@@ -1,0 +1,23 @@
+#[cfg(not(windows))]
+compile_error!("agentsend v1 only supports Windows");
+
+mod apply;
+mod cli;
+mod client;
+mod config;
+mod error;
+mod folder;
+mod git;
+mod net;
+mod pair;
+mod paths;
+mod plan;
+mod proto;
+mod scan;
+mod server;
+mod service;
+mod tls;
+
+fn main() {
+    std::process::exit(cli::main());
+}
