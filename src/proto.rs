@@ -3,13 +3,16 @@
 use crate::error::Error;
 use crate::git::RepoState;
 use crate::scan::{FileEntry, Hash};
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 
 #[derive(Debug, Serialize, Deserialize)]
 pub enum Request {
-    Ping,
+    /// Sent at once, so the other PC can start looking at the folder.
+    Hello(String),
     Sync(Box<SyncRequest>),
 }
 
@@ -20,16 +23,74 @@ pub struct SyncRequest {
     pub overwrite: bool,
     pub dry_run: bool,
     pub link: Option<String>,
-    pub files: Vec<FileEntry>,
+    /// Digest of the content both PCs had after the last sync.
+    pub base: Hash,
+    /// Digest of each part of the file list. Only parts that differ are sent.
+    pub parts: Vec<Digest>,
     pub repo: Option<Repo>,
+}
+
+/// Files and staged entries whose paths fall in the same group.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Part {
+    pub files: Vec<FileEntry>,
+    /// Lines of `RepoState::index`.
+    pub index: Vec<String>,
+}
+
+pub type Digest = [u8; 16];
+pub const PARTS: usize = 256;
+
+impl Part {
+    pub fn digest(&self) -> Digest {
+        let hash = blake3::hash(&postcard::to_stdvec(self).unwrap_or_default());
+        *hash.as_bytes().first_chunk().expect("long enough")
+    }
+}
+
+pub fn part_of(path: &str) -> usize {
+    blake3::hash(crate::paths::key(path).as_bytes()).as_bytes()[0].into()
+}
+
+/// Splits a file list the same way on both PCs.
+pub fn parts<'a>(files: impl Iterator<Item = &'a FileEntry>, index: &str) -> Vec<Part> {
+    let files: Vec<&FileEntry> = files.collect();
+    let files: Vec<(usize, FileEntry)> = files.par_iter().map(|f| (part_of(&f.path), (*f).clone())).collect();
+    let lines: Vec<(&str, (&str, &str))> = index.split_inclusive('\0').zip(crate::git::index_entries(index)).collect();
+    let lines: Vec<(usize, String)> = lines.par_iter().map(|(line, (path, _))| (part_of(path), line.to_string())).collect();
+    let mut all = vec![Part::default(); PARTS];
+    files.into_iter().for_each(|(n, f)| all[n].files.push(f));
+    lines.into_iter().for_each(|(n, l)| all[n].index.push(l));
+    all
+}
+
+/// Puts index lines back in Git's order: by path, then by stage.
+pub fn join_index(mut lines: Vec<String>) -> String {
+    lines.par_sort_by_cached_key(|l| {
+        let (meta, path) = l.split_once('\t').unwrap_or(("", l));
+        (path.trim_end_matches('\0').as_bytes().to_vec(), meta.bytes().last().unwrap_or(0))
+    });
+    lines.concat()
+}
+
+/// How the content both PCs have changed since the last sync.
+#[derive(Debug, Serialize, Deserialize)]
+pub enum BaseUpdate {
+    Same,
+    Changes(Vec<(String, Option<Hash>)>),
+    All(Vec<(String, Hash)>),
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Repo {
     pub format: String,
-    pub roots: Vec<String>,
+    /// The index is empty here. It is sent in parts.
     pub state: RepoState,
     pub remotes: Vec<(String, String)>,
+}
+
+pub fn digest(base: &BTreeMap<String, Hash>) -> Hash {
+    *blake3::hash(&postcard::to_stdvec(base).unwrap_or_default()).as_bytes()
 }
 
 /// Things only the sending PC can answer.
@@ -52,11 +113,14 @@ pub struct Answers {
 
 #[derive(Debug, Serialize, Deserialize)]
 pub enum Reply {
-    Pong,
+    Welcome,
+    /// Send these parts of the file list.
+    Parts(Vec<u8>),
+    /// Which commits does your history start with?
+    Roots,
     Ask(Questions),
     Plan(Box<Plan>),
-    /// What happened, and the content both PCs now have.
-    Done(Box<Report>, Vec<(String, Hash)>),
+    Done(Box<Report>, BaseUpdate),
     Failed(Error),
 }
 
@@ -69,6 +133,8 @@ pub struct Plan {
     pub have: Vec<String>,
     /// False when they already have every commit and staged file.
     pub wants_history: bool,
+    /// False when there is nothing to do.
+    pub changes: bool,
     pub link: String,
 }
 
@@ -77,7 +143,13 @@ pub enum Transfer {
     /// Followed by data frames until `PackEnd`.
     PackStart,
     PackEnd,
-    /// Followed by exactly `1` bytes of data frames.
+    /// Git objects left out of the pack, because the files that follow have
+    /// the same content.
+    Blobs(Vec<Hash>),
+    /// Small files, followed by one data frame with their contents joined.
+    /// The flag says that `net::pack` compressed it.
+    Batch(Vec<(Hash, u32)>, bool),
+    /// A large file, followed by exactly `1` bytes of data frames.
     File(Hash, u64),
     /// Nothing changed here since the scan. Apply it.
     Commit,

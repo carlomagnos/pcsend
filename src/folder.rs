@@ -80,7 +80,11 @@ impl Folder {
     pub fn save_state(&self, state: &State) -> Result<()> {
         std::fs::create_dir_all(self.data()).context("cannot create records folder")?;
         let data = postcard::to_stdvec(state).map_err(|e| Error::new(Kind::Internal, e.to_string()))?;
-        crate::config::write_atomic(&self.data().join("state.bin"), &data)
+        let file = self.data().join("state.bin");
+        if std::fs::read(&file).is_ok_and(|old| old == data) {
+            return Ok(());
+        }
+        crate::config::write_atomic(&file, &data)
     }
 
     pub fn lock(&self) -> Result<FolderLock> {

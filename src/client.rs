@@ -3,17 +3,20 @@
 use crate::config::Config;
 use crate::error::{Context, Error, Kind, Result, err};
 use crate::folder::Folder;
-use crate::git::{Git, RepoState};
+use crate::git::{Git, RepoState, index_entries};
+use crate::gitfiles::hex_id;
 use crate::net::{self, Conn};
 use crate::proto::*;
-use crate::scan::{self, FileEntry, Hash, Scan};
+use crate::quick::{self, Now};
+use crate::scan::{self, FileEntry, Hash, SMALL, Scan};
 use crate::{apply, paths};
 use rayon::prelude::*;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::process::Child;
+use std::sync::mpsc;
 
-const SMALL: u64 = 1 << 20;
 const CHUNK: usize = 1 << 20;
 
 pub struct Options {
@@ -46,23 +49,37 @@ pub fn sync(config: &Config, opts: &Options, warn: impl FnOnce(&Report)) -> Resu
     if folder.repo {
         git.check_supported(Kind::Source)?;
     }
-    let (mut conn, via) = net::dial(config, &config.identity()?, &peer, opts.address.as_deref())?;
-
+    let id = config.identity()?;
     let mut state = folder.state()?;
-    let (look, extra) = std::thread::scope(|s| {
-        let extra = s.spawn(|| if folder.repo { (git.roots(), git.remotes()) } else { (Ok(vec![]), vec![]) });
-        (git.look(), extra.join().expect("no panic"))
+    let (dialed, looked) = std::thread::scope(|s| {
+        let dial = s.spawn(|| {
+            let (mut conn, via) = net::dial(config, &id, &peer, opts.address.as_deref())?;
+            // Reads a refusal at once. It could get lost while we scan.
+            conn.send(&Request::Hello(name.clone()))?;
+            match conn.recv()? {
+                Reply::Welcome => Ok((conn, via)),
+                _ => err(Kind::Rejected, "unexpected answer"),
+            }
+        });
+        let looked = quick::look(&folder, &git).and_then(|mut now| {
+            let scan = scan::scan(&folder, &mut now, &state, true, !opts.dry_run)?;
+            Ok((now, scan))
+        });
+        (dial.join().expect("no panic"), looked)
     });
-    let mut look = look?;
-    let mut scan = scan::scan(&folder, &look, &state, true, !opts.dry_run)?;
-    let repo = match look.state.take() {
+    let (mut conn, via) = dialed?;
+    let (mut now, mut scan) = looked?;
+    let mut index = String::new();
+    let repo = match now.look.state.take() {
         Some(s) => {
             let format = s.format().map_or_else(|| git.format(), |f| Ok(f.to_string()))?;
-            Some(Repo { format, roots: extra.0?, state: s, remotes: extra.1 })
+            index = s.index.clone();
+            Some(Repo { format, state: RepoState { index: String::new(), ..s }, remotes: std::mem::take(&mut now.look.remotes) })
         }
         None => None,
     };
-    let our_state = repo.as_ref().map(|r| r.state.clone());
+    let mut parts = parts(scan.files.values(), &index);
+    let our_state = repo.as_ref().map(|r| RepoState { index, ..r.state.clone() });
     let there = |e: Error| match e.kind {
         Kind::Interrupted | Kind::NotPaired => e,
         _ => Error::new(e.kind, format!("{}: {}", peer.name, e.message)),
@@ -73,13 +90,21 @@ pub fn sync(config: &Config, opts: &Options, warn: impl FnOnce(&Report)) -> Resu
         overwrite: opts.overwrite,
         dry_run: opts.dry_run,
         link: state.peers.get(&peer.id).map(|p| p.link.clone()),
-        files: scan.files.values().cloned().collect(),
+        base: digest(&state.peers.get(&peer.id).map(|p| p.base.clone()).unwrap_or_default()),
+        parts: parts.par_iter().map(Part::digest).collect(),
         repo,
     })))?;
-    let questions = match conn.recv()? {
-        Reply::Ask(q) => q,
-        Reply::Failed(e) => return Err(there(e)),
-        _ => return err(Kind::Rejected, "unexpected answer"),
+    let questions = loop {
+        match conn.recv()? {
+            Reply::Parts(list) => {
+                let send: Vec<Part> = list.iter().map(|n| std::mem::take(&mut parts[usize::from(*n)])).collect();
+                conn.send(&send)?
+            }
+            Reply::Roots => conn.send(&git.roots()?)?,
+            Reply::Ask(q) => break q,
+            Reply::Failed(e) => return Err(there(e)),
+            _ => return err(Kind::Rejected, "unexpected answer"),
+        }
     };
     conn.send(&answer(&folder, &git, questions)?)?;
     let plan = match conn.recv()? {
@@ -101,21 +126,43 @@ pub fn sync(config: &Config, opts: &Options, warn: impl FnOnce(&Report)) -> Resu
     }
 
     // Saved first, so a lost connection cannot make the folders look unrelated.
-    state.peers.entry(peer.id.clone()).or_default().link = plan.link;
-    folder.save_state(&state)?;
+    if state.peers.get(&peer.id).map(|p| &p.link) != Some(&plan.link) {
+        state.peers.entry(peer.id.clone()).or_default().link = plan.link.clone();
+        folder.save_state(&state)?;
+    }
     let sent = (|| {
-        if let Some(s) = our_state.as_ref().filter(|_| plan.wants_history) {
-            if plan.report.created {
-                git.warm_up();
+        let history = our_state.as_ref().filter(|_| plan.wants_history);
+        let mut blobs = HashSet::new();
+        if let Some(s) = history.filter(|s| plan.need.len() > MANY && s.format() == Some("sha1")) {
+            // Most new objects are files that are sent anyway.
+            let staged: HashSet<&str> = index_entries(&s.index).filter_map(|(_, m)| m.split(' ').nth(1)).collect();
+            let ids = plan.need.iter().filter_map(|h| Some((*h, hex_id(scan.blobs.get(h)?))));
+            let mut list = vec![];
+            for (hash, id) in ids.filter(|(_, id)| staged.contains(id.as_str())) {
+                list.push(hash);
+                blobs.insert(id);
             }
-            send_history(&mut conn, &git, s, &plan.have)?;
+            conn.queue(&Transfer::Blobs(list))?;
         }
-        send_files(&mut conn, &folder.path, &scan, &plan.need)?;
-        scan.files.par_iter().try_for_each(|(_, f)| scan::check_unchanged(&folder.path, f))?;
-        if let Some(s) = &our_state
-            && git.state()? != *s
-        {
-            return err(Kind::Interrupted, "this repo changed during the sync. Nothing was applied");
+        std::thread::scope(|threads| {
+            // Git prepares the history while files are being sent.
+            let pack = history.map(|s| threads.spawn(|| start_pack(&git, s, &now, &plan, &blobs)));
+            send_files(&mut conn, &folder.path, &scan, &plan.need)?;
+            match pack {
+                Some(p) => send_pack(&mut conn, p.join().expect("no panic")?),
+                None => Ok(()),
+            }
+        })?;
+        if plan.changes {
+            if !now.same_files(&folder) {
+                scan.files.par_iter().try_for_each(|(_, f)| scan::check_unchanged(&folder.path, f))?;
+            }
+            if let Some(s) = &our_state
+                && !now.same_git(&git)
+                && git.state()? != *s
+            {
+                return err(Kind::Interrupted, "this repo changed during the sync. Nothing was applied");
+            }
         }
         conn.send(&Transfer::Commit)
     })();
@@ -131,8 +178,23 @@ pub fn sync(config: &Config, opts: &Options, warn: impl FnOnce(&Report)) -> Resu
     }
     match conn.recv()? {
         Reply::Done(report, base) => {
-            state.peers.entry(peer.id.clone()).or_default().base = base.into_iter().collect();
-            folder.save_state(&state)?;
+            let same = matches!(base, BaseUpdate::Same);
+            let ours = &mut state.peers.entry(peer.id.clone()).or_default().base;
+            match base {
+                BaseUpdate::Same => {}
+                BaseUpdate::All(all) => *ours = all.into_iter().collect(),
+                BaseUpdate::Changes(list) => {
+                    for (path, hash) in list {
+                        match hash {
+                            Some(h) => ours.insert(path, h),
+                            None => ours.remove(&path),
+                        };
+                    }
+                }
+            }
+            if !same {
+                folder.save_state(&state)?;
+            }
             scan.files.clear();
             Ok(done(*report, scan, &conn))
         }
@@ -166,8 +228,19 @@ fn stopped(conn: &Conn) -> Result<()> {
     if conn.has_incoming() { err(Kind::Interrupted, "the other PC stopped the sync") } else { Ok(()) }
 }
 
-fn send_history(conn: &mut Conn, git: &Git, state: &RepoState, have: &[String]) -> Result<()> {
-    let mut child = git.pack(state, have)?;
+/// Below this, listing objects costs more than it saves.
+const MANY: usize = 100;
+
+fn start_pack(git: &Git, state: &RepoState, now: &Now, plan: &Plan, blobs: &HashSet<String>) -> Result<Child> {
+    let wanted = git.wanted(state, &now.look, &plan.have)?;
+    if blobs.is_empty() {
+        return git.pack(wanted, true);
+    }
+    let objects = git.objects(&wanted)?;
+    git.pack(objects.iter().filter(|o| !blobs.contains(*o)).map(|o| format!("{o}\n")).collect(), false)
+}
+
+fn send_pack(conn: &mut Conn, mut child: Child) -> Result<()> {
     let mut out = child.stdout.take().expect("piped");
     let mut buf = vec![0u8; CHUNK];
     out.read_exact(&mut buf[..12]).map_err(|_| Error::new(Kind::Source, "Git could not read this repo's history. Try `git fsck`"))?;
@@ -200,35 +273,97 @@ fn send_files(conn: &mut Conn, root: &Path, scan: &Scan, need: &[Hash]) -> Resul
         .collect::<Result<_>>()?;
     let (small, large): (Vec<_>, Vec<_>) = files.into_iter().partition(|f| f.size <= SMALL);
     let changed = |f: &FileEntry| Error::new(Kind::Interrupted, format!("{} changed during the sync. Nothing was applied", f.path));
-    for group in small.chunks(256) {
-        let read: Vec<Result<Vec<u8>>> = group
-            .par_iter()
-            .map(|f| {
-                let data = std::fs::read(root.join(&f.path)).map_err(|_| changed(f))?;
-                if blake3::hash(&data).as_bytes() == &f.hash { Ok(data) } else { Err(changed(f)) }
-            })
-            .collect();
-        for (f, data) in group.iter().zip(read) {
-            conn.queue(&Transfer::File(f.hash, f.size))?;
-            let data = data?;
-            if !data.is_empty() {
-                conn.data(&data)?;
-            }
+    let mut groups: Vec<Vec<&FileEntry>> = vec![];
+    let mut room = 0;
+    for f in small {
+        if room < f.size.max(1024) {
+            groups.push(vec![]);
+            room = SMALL;
         }
-        stopped(conn)?;
+        room = room.saturating_sub(f.size.max(1024));
+        groups.last_mut().expect("just added").push(f);
     }
+    ahead(
+        |out| {
+            for some in groups.chunks(8) {
+                let read: Vec<Result<_>> = some
+                    .par_iter()
+                    .map(|group| {
+                        let mut all = vec![];
+                        for f in group {
+                            let data = std::fs::read(root.join(&f.path)).map_err(|_| changed(f))?;
+                            if blake3::hash(&data).as_bytes() != &f.hash {
+                                return Err(changed(f));
+                            }
+                            all.extend_from_slice(&data);
+                        }
+                        let packed = net::pack(&all);
+                        let list = group.iter().map(|f| (f.hash, f.size as u32)).collect();
+                        Ok((Transfer::Batch(list, packed.is_some()), packed.unwrap_or(all)))
+                    })
+                    .collect();
+                if !read.into_iter().all(|r| out.send(r).is_ok()) {
+                    return;
+                }
+            }
+        },
+        |(message, data)| {
+            conn.queue(&message)?;
+            conn.data(&data)?;
+            stopped(conn)
+        },
+    )?;
     for f in large {
-        let mut file = std::fs::File::open(root.join(&f.path)).map_err(|_| changed(f))?;
         conn.queue(&Transfer::File(f.hash, f.size))?;
-        let mut buf = vec![0u8; CHUNK];
-        let mut left = f.size;
-        while left > 0 {
-            let want = left.min(CHUNK as u64) as usize;
-            file.read_exact(&mut buf[..want]).map_err(|_| changed(f))?;
-            conn.data(&buf[..want])?;
-            left -= want as u64;
-            stopped(conn)?;
-        }
+        ahead(
+            |out| {
+                let read = || -> Result<()> {
+                    let mut file = std::fs::File::open(root.join(&f.path)).map_err(|_| changed(f))?;
+                    let (mut left, mut compress) = (f.size, true);
+                    while left > 0 {
+                        let mut chunks = vec![];
+                        while left > 0 && chunks.len() < 8 {
+                            let mut buf = vec![0u8; left.min(CHUNK as u64) as usize];
+                            file.read_exact(&mut buf).map_err(|_| changed(f))?;
+                            left -= buf.len() as u64;
+                            chunks.push(buf);
+                        }
+                        // Videos and archives do not get smaller, so stop trying.
+                        compress = compress && net::pack(&chunks[0]).is_some();
+                        let ready: Vec<_> = chunks
+                            .into_par_iter()
+                            .map(|c| match compress.then(|| net::pack(&c)).flatten() {
+                                Some(p) => (true, p),
+                                None => (false, c),
+                            })
+                            .collect();
+                        if !ready.into_iter().all(|c| out.send(Ok(c)).is_ok()) {
+                            break;
+                        }
+                    }
+                    Ok(())
+                };
+                if let Err(e) = read() {
+                    let _ = out.send(Err(e));
+                }
+            },
+            |(packed, data)| {
+                if packed { conn.packed(&data) } else { conn.data(&data) }?;
+                stopped(conn)
+            },
+        )?;
     }
     Ok(())
+}
+
+/// Prepares data on another thread while earlier data is being sent.
+fn ahead<T: Send>(make: impl FnOnce(mpsc::SyncSender<Result<T>>) + Send, mut send: impl FnMut(T) -> Result<()>) -> Result<()> {
+    std::thread::scope(|s| {
+        let (tx, rx) = mpsc::sync_channel(8);
+        s.spawn(move || make(tx));
+        for item in rx {
+            send(item?)?;
+        }
+        Ok(())
+    })
 }

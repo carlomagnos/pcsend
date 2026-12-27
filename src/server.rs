@@ -1,31 +1,45 @@
 //! The receiving side of a sync.
 
-use crate::apply::{self, Staging};
+use crate::apply::{self, Facts, Staging};
 use crate::config::{Config, Peer, random_hex};
 use crate::error::{Context, Error, Kind, Result, err};
 use crate::folder::Folder;
 use crate::git::{self, Git, Head, RepoState};
-use crate::net::{Conn, Frame, decode};
+use crate::gitfiles::{self, BlobPack, hex_id};
+use crate::net::{Conn, Frame, decode, unpack};
 use crate::paths;
 use crate::plan::{self, FileRules, Files, Op, Relation};
 use crate::proto::*;
-use crate::scan::{self, Hash, hash_file};
+use crate::quick::{self, GitStamp, Known, Now};
+use crate::scan::{self, FileEntry, Hash, hash_file};
 use rayon::prelude::*;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Write;
-use std::path::Path;
-use std::sync::{Arc, Mutex, mpsc};
-
-const SMALL: u64 = 1 << 20;
+use std::path::{Path, PathBuf};
+use std::process::Child;
+use std::sync::{Mutex, OnceLock, mpsc};
+use std::time::{Duration, Instant};
 
 pub fn handle(conn: &mut Conn, config: &Config, peer: &Peer) -> Result<()> {
-    conn.set_timeout(Some(std::time::Duration::from_secs(120)))?;
-    let request = conn.recv::<Request>()?;
+    conn.set_timeout(Some(Duration::from_secs(120)))?;
+    let mut request = conn.recv::<Request>()?;
+    // The other PC greets first and sends its request once it is ready.
+    let mut early = None;
+    if let Request::Hello(name) = &request {
+        conn.send(&Reply::Welcome)?;
+        early = look_early(config, name);
+        // Reading a large folder can take long.
+        conn.set_timeout(None)?;
+        request = match conn.recv() {
+            Ok(r) => r,
+            Err(_) => return Ok(()),
+        };
+    }
     conn.set_timeout(None)?;
     match request {
-        Request::Ping => conn.send(&Reply::Pong),
+        Request::Hello(_) => err(Kind::Rejected, "unexpected message"),
         Request::Sync(r) => {
-            let result = sync(conn, config, peer, *r);
+            let result = sync(conn, config, peer, *r, early);
             if let Err(e) = &result {
                 let _ = conn.send(&Reply::Failed(e.clone()));
                 conn.linger();
@@ -42,7 +56,7 @@ struct Target {
     new: bool,
 }
 
-fn open_target(config: &Config, req: &SyncRequest) -> Result<Target> {
+fn open_target(config: &Config, req: &mut SyncRequest, if_new: &mut dyn FnMut(&mut SyncRequest) -> Result<()>) -> Result<Target> {
     paths::check_name(&req.folder)?;
     let root = config.settings()?.root.ok_or_else(|| Error::new(Kind::Setup, "the other PC has no folder for synced projects"))?;
     if !root.is_dir() {
@@ -58,6 +72,9 @@ fn open_target(config: &Config, req: &SyncRequest) -> Result<Target> {
     if !new && folder.repo != is_repo {
         let (a, b) = if is_repo { ("a Git repo", "not one") } else { ("not a Git repo", "one") };
         return err(Kind::Rejected, format!("{} is {a} here but {b} on the other PC", path.display()));
+    }
+    if new {
+        if_new(req)?;
     }
     if new && !req.dry_run {
         std::fs::create_dir_all(&path).context(format!("cannot create {}", path.display()))?;
@@ -118,20 +135,90 @@ fn relations(git: Option<&Git>, ours: &RepoState, theirs: &RepoState) -> Result<
     Ok((found, ask))
 }
 
-fn sync(conn: &mut Conn, config: &Config, peer: &Peer, req: SyncRequest) -> Result<()> {
+struct Early {
+    path: PathBuf,
+    start: Instant,
+    backups: Option<quick::Item>,
+    now: Now,
+}
+
+/// Looks at the folder while the other PC still reads its own.
+fn look_early(config: &Config, name: &str) -> Option<Early> {
+    paths::check_name(name).ok()?;
+    let path = config.settings().ok()?.root?.join(name);
+    let folder = Folder::at(&path);
+    if paths::is_link(&path) || !folder.data().join("state.bin").is_file() {
+        return None;
+    }
+    let (start, backups) = (Instant::now(), apply::backups_item(&folder));
+    let now = quick::look(&folder, &folder.git(&config.home).ok()?).ok()?;
+    Some(Early { path, start, backups, now })
+}
+
+/// Gets the parts of the other PC's file list that differ from `same`.
+fn ask_parts(conn: &mut Conn, req: &mut SyncRequest, theirs: &Files, index: &str) -> Result<Files> {
+    let same = parts(theirs.values(), index);
+    let digests: Vec<Digest> = same.par_iter().map(Part::digest).collect();
+    let differ: Vec<u8> = (0..=255u8).filter(|n| digests[usize::from(*n)] != req.parts[usize::from(*n)]).collect();
+    let mut files = theirs.clone();
+    let mut new: Vec<Part> = vec![];
+    if !differ.is_empty() {
+        conn.send(&Reply::Parts(differ.clone()))?;
+        new = conn.recv()?;
+        if new.len() != differ.len() {
+            return err(Kind::Rejected, "unexpected answer");
+        }
+    }
+    let same_index = differ.iter().zip(&new).all(|(n, p)| p.index == same[usize::from(*n)].index);
+    for n in &differ {
+        for f in &same[usize::from(*n)].files {
+            files.remove(&paths::key(&f.path));
+        }
+    }
+    let mut lines: Vec<String> = vec![];
+    if !same_index {
+        let kept = same.into_iter().enumerate().filter(|(n, _)| !differ.contains(&(*n as u8)));
+        lines = kept.flat_map(|(_, p)| p.index).collect();
+    }
+    for (n, part) in differ.iter().zip(new) {
+        if !same_index {
+            lines.extend(part.index);
+        }
+        for f in part.files {
+            paths::check(&f.path)?;
+            if part_of(&f.path) != usize::from(*n) {
+                return err(Kind::Rejected, "unexpected answer");
+            }
+            if let Some(other) = files.insert(paths::key(&f.path), f) {
+                return err(Kind::Rejected, format!("two files are named {} except for upper and lower case", other.path));
+            }
+        }
+    }
+    if let Some(r) = &mut req.repo {
+        if lines.iter().any(|l| l.find('\0') != Some(l.len() - 1)) {
+            return err(Kind::Rejected, "the other PC sent invalid Git data");
+        }
+        r.state.index = if same_index { index.into() } else { join_index(lines) };
+        r.state.check()?;
+    }
+    Ok(files)
+}
+
+fn sync(conn: &mut Conn, config: &Config, peer: &Peer, mut req: SyncRequest, early: Option<Early>) -> Result<()> {
     if req.version != VERSION {
         return err(Kind::Rejected, "the PCs have different agentsend versions. Update both");
     }
-    let mut ours: Files = BTreeMap::new();
-    for f in &req.files {
-        paths::check(&f.path)?;
-        if ours.insert(paths::key(&f.path), f.clone()).is_some() {
-            return err(Kind::Rejected, format!("two files are named {} except for upper and lower case", f.path));
-        }
+    if req.parts.len() != PARTS {
+        return err(Kind::Rejected, "unexpected message");
     }
-    let Target { folder, git, new } = open_target(config, &req)?;
+    let mut ours: Files = BTreeMap::new();
+    // For a new folder everything is needed, and checked before it is created.
+    let Target { folder, git, new } = open_target(config, &mut req, &mut |req| {
+        ours = ask_parts(conn, req, &BTreeMap::new(), "")?;
+        Ok(())
+    })?;
     let git = git.as_ref();
-    let _lock = if req.dry_run { None } else { Some(folder.lock()?) };
+    let lock = if req.dry_run { None } else { Some(folder.lock()?) };
     let mut report = Report { path: folder.path.display().to_string(), created: new, ..Default::default() };
     if let Some(git) = git {
         if !req.dry_run {
@@ -150,12 +237,8 @@ fn sync(conn: &mut Conn, config: &Config, peer: &Peer, req: SyncRequest) -> Resu
     let mut state = folder.state()?;
     let saved = state.peers.get(&peer.id).cloned();
     let linked = saved.as_ref().is_some_and(|s| Some(&s.link) == req.link.as_ref());
-    let our_repo = req.repo.as_ref();
     let mut same = new || linked;
-    if let Some(r) = our_repo {
-        r.state.check()?;
-    }
-    if let (Some(r), Some(git)) = (our_repo, git)
+    if let (Some(r), Some(git)) = (&req.repo, git)
         && !new
     {
         if !linked {
@@ -163,13 +246,15 @@ fn sync(conn: &mut Conn, config: &Config, peer: &Peer, req: SyncRequest) -> Resu
                 return err(Kind::Rejected, "the two repos use different Git object formats");
             }
             let roots = git.roots()?;
-            let shared = roots.iter().any(|x| r.roots.contains(x));
+            conn.send(&Reply::Roots)?;
+            let theirs: Vec<String> = conn.recv()?;
+            let shared = roots.iter().any(|x| theirs.contains(x));
             if !roots.is_empty() && !shared {
                 return err(Kind::Rejected, format!("{} on the other PC is a different repo with the same name", folder.path.display()));
             }
             same |= shared;
         }
-    } else if our_repo.is_none() && saved.is_some() && !linked {
+    } else if req.repo.is_none() && saved.is_some() && !linked {
         return err(
             Kind::Rejected,
             format!(
@@ -181,17 +266,43 @@ fn sync(conn: &mut Conn, config: &Config, peer: &Peer, req: SyncRequest) -> Resu
     }
     let link = saved.as_ref().map(|s| s.link.clone()).or(req.link.clone()).unwrap_or_else(|| random_hex(8));
     let base = if same { saved.map(|s| s.base).unwrap_or_default() } else { BTreeMap::new() };
+    let old_base = base.clone();
 
     // ---- compare ----
-    let mut look = git.map(|g| g.look()).transpose()?.unwrap_or_default();
-    let theirs: Files = scan::scan(&folder, &look, &state, false, !req.dry_run && !new)?.files;
-    let empty =
-        || RepoState { head: Head::Branch("refs/heads/main".into(), None), refs: BTreeMap::new(), stash: vec![], index: String::new() };
-    let their_repo = match (our_repo, git) {
-        (Some(_), Some(_)) => look.state.take(),
-        (Some(_), None) => Some(empty()),
-        _ => None,
+    let mut now = match git {
+        // Used if it is fresh. Changes since then are caught before applying.
+        Some(g) if !new => match early {
+            Some(e)
+                if e.path == folder.path
+                    && e.start.elapsed() < Duration::from_secs(2)
+                    && e.backups == apply::backups_item(&folder)
+                    && e.now.same_git(g) =>
+            {
+                e.now
+            }
+            _ => quick::look(&folder, g)?,
+        },
+        _ => {
+            let state = req.repo.as_ref().map(|_| RepoState {
+                head: Head::unborn(&folder.path),
+                refs: BTreeMap::new(),
+                stash: vec![],
+                index: String::new(),
+            });
+            let stamp = GitStamp::read(&folder.path.join(".git"), &[]);
+            Now::empty(git::Look { state, ..Default::default() }, stamp)
+        }
     };
+    let scan = scan::scan(&folder, &mut now, &state, false, !req.dry_run && !new)?;
+    let (theirs, mut blobs) = (scan.files, scan.blobs);
+    if !new {
+        let index = req.repo.as_ref().and(now.look.state.as_ref()).map(|s| s.index.as_str());
+        ours = ask_parts(conn, &mut req, &theirs, index.unwrap_or(""))?;
+    }
+    let our_repo = req.repo.as_ref();
+    let their_repo = our_repo.and(now.look.state.clone());
+    let look = &now.look;
+    let fresh = theirs.is_empty() && (new || apply::is_empty(&folder.path));
     // Nothing to lose, for example after an interrupted first sync.
     let bare = theirs.is_empty() && their_repo.as_ref().is_none_or(|t| t.tips().is_empty());
     if req.overwrite && !same && !bare {
@@ -208,12 +319,15 @@ fn sync(conn: &mut Conn, config: &Config, peer: &Peer, req: SyncRequest) -> Resu
         if req.overwrite
             && let Some(g) = git
         {
-            let known = g.known(r.state.tips())?;
+            let (ours, theirs) = (r.state.tips(), t.tips());
+            let known = if theirs.is_subset(&ours) { HashSet::new() } else { g.known(ours.iter().copied())? };
             let mut names: Vec<String> = t.refs.keys().cloned().collect();
             if let Head::Detached(_) = t.head {
                 names.push("HEAD".into());
             }
-            lost = g.commits_missing(&names, &known)?;
+            if !theirs.is_subset(&ours) {
+                lost = g.commits_missing(&names, &known)?;
+            }
             questions.reachable = lost.iter().map(|c| c.id.clone()).collect();
         }
     }
@@ -240,7 +354,7 @@ fn sync(conn: &mut Conn, config: &Config, peer: &Peer, req: SyncRequest) -> Resu
     let rules = FileRules { overwrite: req.overwrite, head, base: &base, our_name: &peer.name };
     let mut files = plan::files(&ours, &theirs, &rules);
     files.ops.retain(|op| !matches!(op, Op::Delete(f) if protected.contains(&paths::key(&f.path))));
-    if !new {
+    if !fresh {
         let reasons: Vec<Option<String>> = files.ops.par_iter().map(|op| blocked(&folder.path, &theirs, op, req.overwrite)).collect();
         let mut reasons = reasons.into_iter();
         files.ops.retain(|op| match reasons.next().flatten() {
@@ -284,13 +398,13 @@ fn sync(conn: &mut Conn, config: &Config, peer: &Peer, req: SyncRequest) -> Resu
     if req.overwrite {
         let reach = answers_for(&answers.reachable, lost.iter().map(|c| c.id.clone()))?;
         lost.retain(|c| !reach.contains(&c.id));
-        report.at_risk = at_risk(&files.ops, &base, lost, &look, our_repo.map(|r| &r.state), their_repo.as_ref())?;
+        report.at_risk = at_risk(&files.ops, &base, lost, look, our_repo.map(|r| &r.state), their_repo.as_ref())?;
     }
 
     // ---- what is missing? ----
-    let staging = if req.dry_run { None } else { Some(Staging::open(&folder)?) };
-    if let Some(s) = &staging {
-        s.check();
+    let mut staging = if req.dry_run || files.ops.is_empty() { None } else { Some(Staging::open(&folder)?) };
+    if let Some(s) = staging.as_mut().filter(|_| fresh) {
+        s.lay_out(&files.ops)?;
     }
     let local: HashMap<Hash, &str> = theirs.values().map(|f| (f.hash, f.path.as_str())).collect();
     let mut wanted: BTreeMap<Hash, u64> = BTreeMap::new();
@@ -313,18 +427,46 @@ fn sync(conn: &mut Conn, config: &Config, peer: &Peer, req: SyncRequest) -> Resu
     let wants_history = match (our_repo, &their_repo, git) {
         (Some(r), Some(t), Some(g)) => {
             let tips = r.state.tips();
-            t.index != r.state.index || g.known(tips.iter().copied())?.len() < tips.len()
+            let new: Vec<&str> = tips.difference(&t.tips()).copied().collect();
+            t.index != r.state.index || g.known(new.iter().copied())?.len() < new.len()
         }
         (Some(_), ..) => true,
         _ => false,
     };
-    conn.send(&Reply::Plan(Box::new(Plan { report: report.clone(), need: need.clone(), have, wants_history, link: link.clone() })))?;
-    let (Some(git), Some(staging)) = (git, staging) else { return Ok(()) };
+    let repo = git_plan.as_ref().zip(their_repo.as_ref()).map(|(p, t)| (t, &p.target)).filter(|(a, b)| a != b);
+    let changes = !files.ops.is_empty() || repo.is_some();
+    conn.send(&Reply::Plan(Box::new(Plan {
+        report: report.clone(),
+        need: need.clone(),
+        have,
+        wants_history,
+        changes,
+        link: link.clone(),
+    })))?;
+    let Some(git) = git else { return Ok(()) };
     if req.dry_run {
         return Ok(());
     }
 
-    receive(conn, git, &staging, &need.iter().map(|h| (*h, wanted[h])).collect())?;
+    let staging = match staging {
+        Some(s) => s,
+        None => Staging::open(&folder)?,
+    };
+    let last = apply::placed_by_move(&files.ops);
+    let need: HashMap<Hash, &FileEntry> = need.iter().map(|h| (*h, last[h])).collect();
+    let receiver =
+        Receiver { git, staging: &staging, need: &need, repo: our_repo.is_some(), ids: Mutex::default(), blobs: OnceLock::new() };
+    receiver.run(conn)?;
+    blobs.extend(receiver.ids.into_inner().unwrap());
+    let rebuilt = match receiver.blobs.into_inner() {
+        Some(b) => b.finish().map(|_| true)?,
+        None => false,
+    };
+    if let (true, Some(r)) = (rebuilt, our_repo) {
+        let staged = git::index_entries(&r.state.index).filter(|(_, m)| !m.starts_with("160000")).filter_map(|(_, m)| m.split(' ').nth(1));
+        let all: HashSet<&str> = r.state.tips().into_iter().chain(staged).collect();
+        git.check_complete(&all.iter().map(|s| format!("{s}\n")).collect::<String>())?;
+    }
     for h in wanted.keys().filter(|h| !staging.has(h)) {
         let from = local.get(h).ok_or_else(|| Error::new(Kind::Interrupted, "some content did not arrive"))?;
         if !staging.copy_from(&folder.path.join(from), h)? {
@@ -332,10 +474,11 @@ fn sync(conn: &mut Conn, config: &Config, peer: &Peer, req: SyncRequest) -> Resu
         }
     }
 
-    let repo = git_plan.as_ref().zip(their_repo.as_ref()).map(|(p, t)| (t, &p.target)).filter(|(a, b)| a != b);
-    if !files.ops.is_empty() || repo.is_some() {
+    if changes {
         let mode = if req.overwrite { "overwrite" } else { "sync" };
-        report.backup_id = apply::apply(&folder, git, &files.ops, repo, &staging, &format!("{mode} from {}", peer.name))?;
+        let matching = repo.map(|(old, new)| matching(&files.ops, &theirs, &blobs, look, old, new)).unwrap_or_default();
+        let facts = Facts { now: Some(&now), fresh, matching };
+        report.backup_id = apply::apply(&folder, git, &files.ops, repo, &staging, &format!("{mode} from {}", peer.name), &facts)?;
     }
     staging.clear();
 
@@ -348,11 +491,76 @@ fn sync(conn: &mut Conn, config: &Config, peer: &Peer, req: SyncRequest) -> Resu
         };
     }
     let base = plan::agreed(&ours, &after, &base, &files.conflicts);
+    let old_conflicts = state.conflicts.clone();
     state.conflicts.extend(files.conflicts.iter().map(|c| (c.copy.clone(), c.path.clone())));
     state.conflicts.retain(|copy, _| folder.path.join(copy).exists());
     state.peers.insert(peer.id.clone(), crate::folder::PeerState { link, base: base.clone() });
-    folder.save_state(&state)?;
-    conn.send(&Reply::Done(Box::new(report), base.into_iter().collect()))
+    if base != old_base || state.conflicts != old_conflicts || !linked {
+        folder.save_state(&state)?;
+    }
+    if changes {
+        for op in &files.ops {
+            now.memory.hashes.remove(op.path());
+            if let Some(f) = op.incoming() {
+                let known = Known { stamp: (f.size, f.mtime), hash: f.hash, blob: blobs.get(&f.hash).copied() };
+                now.memory.hashes.insert(f.path.clone(), known);
+            }
+        }
+    }
+    drop(lock);
+    conn.send(&Reply::Done(Box::new(report), base_update(&old_base, base, &req.base)))?;
+    if changes {
+        // Looks again now, so the next sync does not have to.
+        let git = folder.git(&config.home)?;
+        std::thread::spawn(move || {
+            now.memory.save(&folder);
+            if let Ok(mut now) = quick::look(&folder, &git) {
+                let _ = scan::scan(&folder, &mut now, &state, false, true);
+            }
+        });
+    }
+    Ok(())
+}
+
+fn base_update(old: &BTreeMap<String, Hash>, new: BTreeMap<String, Hash>, theirs: &Hash) -> BaseUpdate {
+    if digest(old) != *theirs {
+        return BaseUpdate::All(new.into_iter().collect());
+    }
+    if *old == new {
+        return BaseUpdate::Same;
+    }
+    let gone = old.keys().filter(|k| !new.contains_key(*k)).map(|k| (k.clone(), None));
+    let set = new.iter().filter(|(k, h)| old.get(*k) != Some(h)).map(|(k, h)| (k.clone(), Some(*h)));
+    BaseUpdate::Changes(gone.chain(set).collect())
+}
+
+/// Files that will have the same content as their staged version.
+fn matching(
+    ops: &[Op],
+    theirs: &Files,
+    blobs: &HashMap<Hash, [u8; 20]>,
+    look: &git::Look,
+    old: &RepoState,
+    new: &RepoState,
+) -> HashMap<String, (u64, quick::Time)> {
+    let ops: HashMap<String, Option<&FileEntry>> = ops.iter().map(|op| (paths::key(op.path()), op.incoming())).collect();
+    let old: HashMap<&str, &str> = git::index_entries(&old.index).collect();
+    let edited: HashSet<&str> = look.changes.iter().filter(|(c, _)| !c.ends_with(' ')).map(|(_, p)| p.as_str()).collect();
+    git::index_entries(&new.index)
+        .filter_map(|(path, meta)| {
+            let key = paths::key(path);
+            let op = ops.get(&key);
+            let f = match op {
+                Some(f) => (*f)?,
+                None => theirs.get(&key)?,
+            };
+            let id = meta.split(' ').nth(1)?;
+            let same = blobs.get(&f.hash).is_some_and(|b| hex_id(b) == id);
+            // Git itself called it unchanged, for example after converting line endings.
+            let clean = op.is_none() && old.get(path) == Some(&meta) && !edited.contains(path);
+            (same || clean).then(|| (path.to_string(), (f.size, f.mtime)))
+        })
+        .collect()
 }
 
 fn answers_for(answers: &[bool], items: impl Iterator<Item = String>) -> Result<HashSet<String>> {
@@ -453,127 +661,172 @@ fn at_risk(
     Ok(risk)
 }
 
-fn receive(conn: &mut Conn, git: &Git, staging: &Staging, need: &BTreeMap<Hash, u64>) -> Result<()> {
-    let failure: Arc<Mutex<Option<Error>>> = Arc::default();
-    let (tx, rx) = mpsc::sync_channel::<(Hash, Vec<u8>)>(256);
-    let rx = Arc::new(Mutex::new(rx));
-    let workers = std::thread::available_parallelism().map_or(8, |n| n.get() * 2).min(16);
-    std::thread::scope(|scope| {
-        for _ in 0..workers {
-            let (rx, failure) = (rx.clone(), failure.clone());
-            scope.spawn(move || {
-                loop {
-                    let Ok((hash, data)) = ({ rx.lock().unwrap().recv() }) else { break };
-                    if let Err(e) = store(staging, &hash, &data) {
-                        failure.lock().unwrap().get_or_insert(e);
+type Batch = (Vec<(Hash, u32)>, bool, Vec<u8>);
+
+/// Stores what arrives, on several threads.
+struct Receiver<'a> {
+    git: &'a Git,
+    staging: &'a Staging,
+    need: &'a HashMap<Hash, &'a FileEntry>,
+    repo: bool,
+    /// Git's IDs of the small files that arrived.
+    ids: Mutex<HashMap<Hash, [u8; 20]>>,
+    blobs: OnceLock<BlobPack>,
+}
+
+impl Receiver<'_> {
+    fn run(&self, conn: &mut Conn) -> Result<()> {
+        let failure: Mutex<Option<Error>> = Mutex::default();
+        let (tx, rx) = mpsc::sync_channel::<Batch>(16);
+        let rx = Mutex::new(rx);
+        let workers = std::thread::available_parallelism().map_or(8, |n| n.get() * 2).min(16);
+        let packs = std::thread::scope(|scope| {
+            for _ in 0..workers {
+                scope.spawn(|| {
+                    loop {
+                        let Ok(batch) = ({ rx.lock().unwrap().recv() }) else { break };
+                        if failure.lock().unwrap().is_none()
+                            && let Err(e) = self.store(batch)
+                        {
+                            failure.lock().unwrap().get_or_insert(e);
+                        }
                     }
-                }
-            });
-        }
-        let result = receive_loop(conn, git, staging, need, &tx, &failure);
-        drop(tx);
-        result
-    })?;
-    match failure.lock().unwrap().take() {
-        Some(e) => Err(e),
-        None => Ok(()),
-    }
-}
-
-fn store(staging: &Staging, hash: &Hash, data: &[u8]) -> Result<()> {
-    if blake3::hash(data).as_bytes() != hash {
-        return err(Kind::Checksum, "a file arrived damaged");
-    }
-    // A half-written file is found by `Staging::check` before the next use.
-    std::fs::write(staging.path(hash), data).context("cannot store a file there")
-}
-
-fn receive_loop(
-    conn: &mut Conn,
-    git: &Git,
-    staging: &Staging,
-    need: &BTreeMap<Hash, u64>,
-    small: &mpsc::SyncSender<(Hash, Vec<u8>)>,
-    failure: &Mutex<Option<Error>>,
-) -> Result<()> {
-    loop {
-        if let Some(e) = failure.lock().unwrap().take() {
+                });
+            }
+            let result = self.read(conn, &tx, &failure);
+            drop(tx);
+            result
+        })?;
+        if let Some(e) = failure.into_inner().unwrap() {
             return Err(e);
         }
-        match conn.recv()? {
-            Transfer::Commit => return Ok(()),
-            Transfer::Cancel(e) => return Err(e),
-            Transfer::PackEnd => return err(Kind::Rejected, "unexpected message"),
-            Transfer::PackStart => {
-                let mut child = git.unpack()?;
-                let mut stdin = child.stdin.take().expect("piped");
-                loop {
-                    match conn.frame_in()? {
-                        // A write error means Git stopped. Its message is read below.
-                        Frame::Data(d) => {
-                            let _ = stdin.write_all(&d);
-                        }
-                        Frame::Message(m) => match decode(&m)? {
-                            Transfer::PackEnd => break,
-                            Transfer::Cancel(e) => {
-                                let _ = child.kill();
-                                let _ = child.wait();
-                                return Err(e);
-                            }
-                            _ => return err(Kind::Rejected, "unexpected message"),
-                        },
-                    }
-                }
-                drop(stdin);
-                let out = child.wait_with_output().context("cannot run Git")?;
-                if !out.status.success() {
-                    return err(Kind::Checksum, format!("Git rejected the history: {}", String::from_utf8_lossy(&out.stderr).trim()));
+        for p in packs {
+            gitfiles::finish_unpack(p)?;
+        }
+        Ok(())
+    }
+
+    fn store(&self, (list, packed, data): Batch) -> Result<()> {
+        let data = if packed { unpack(&data)? } else { data };
+        let mut rest = &data[..];
+        let (mut ids, mut stored) = (vec![], vec![]);
+        for (hash, size) in list {
+            let f = self.wanted(&hash, size.into())?;
+            let Some((data, after)) = rest.split_at_checked(size as usize) else { return err(Kind::Rejected, "unexpected data") };
+            rest = after;
+            if blake3::hash(data).as_bytes() != &hash {
+                return err(Kind::Checksum, "a file arrived damaged");
+            }
+            if self.repo {
+                ids.push((hash, gitfiles::blob_id(data)));
+                if let Some(b) = self.blobs.get() {
+                    b.add(&hash, data)?;
                 }
             }
-            Transfer::File(hash, size) => {
-                if need.get(&hash) != Some(&size) {
-                    return err(Kind::Rejected, "a file was sent that was not requested");
-                }
-                let mut left = size;
-                let mut next = |conn: &mut Conn| -> Result<Option<Vec<u8>>> {
-                    if left == 0 {
-                        return Ok(None);
+            // A half-written file is found by `Staging::check` before the next use.
+            let write = || -> std::io::Result<()> {
+                let mut file = std::fs::File::create(self.staging.path(&hash))?;
+                file.write_all(data)?;
+                scan::set_file_time(&file, f.mtime);
+                Ok(())
+            };
+            write().context("cannot store a file there")?;
+            stored.push(hash);
+        }
+        self.staging.add(stored);
+        self.ids.lock().unwrap().extend(ids);
+        Ok(())
+    }
+
+    fn wanted(&self, hash: &Hash, size: u64) -> Result<&FileEntry> {
+        let f = self.need.get(hash).filter(|f| f.size == size);
+        f.copied().ok_or_else(|| Error::new(Kind::Rejected, "a file was sent that was not requested"))
+    }
+
+    fn read(&self, conn: &mut Conn, small: &mpsc::SyncSender<Batch>, failure: &Mutex<Option<Error>>) -> Result<Vec<Child>> {
+        let mut packs = vec![];
+        loop {
+            if let Some(e) = failure.lock().unwrap().take() {
+                return Err(e);
+            }
+            match conn.recv()? {
+                Transfer::Commit => return Ok(packs),
+                Transfer::Cancel(e) => return Err(e),
+                Transfer::PackEnd => return err(Kind::Rejected, "unexpected message"),
+                Transfer::Blobs(list) => {
+                    if !list.iter().all(|h| self.need.contains_key(h)) || self.blobs.set(BlobPack::start(self.git, list)?).is_err() {
+                        return err(Kind::Rejected, "unexpected message");
                     }
-                    match conn.frame_in()? {
-                        Frame::Data(d) if !d.is_empty() && d.len() as u64 <= left => {
-                            left -= d.len() as u64;
-                            Ok(Some(d))
-                        }
-                        Frame::Message(m) => match decode(&m)? {
-                            Transfer::Cancel(e) => Err(e),
-                            _ => err(Kind::Rejected, "unexpected message"),
-                        },
-                        _ => err(Kind::Rejected, "unexpected data"),
+                }
+                Transfer::PackStart => packs.push(self.read_pack(conn)?),
+                Transfer::Batch(list, packed) => match conn.frame_in()? {
+                    Frame::Data(d) => {
+                        let _ = small.send((list, packed, d));
                     }
-                };
-                if size <= SMALL {
-                    let mut data = Vec::with_capacity(size as usize);
-                    while let Some(d) = next(conn)? {
-                        if data.is_empty() { data = d } else { data.extend_from_slice(&d) }
-                    }
-                    let _ = small.send((hash, data));
-                    continue;
-                }
-                let temp = staging.temp();
-                let mut file = std::fs::File::create(&temp).context("cannot store a file there")?;
-                let mut hasher = blake3::Hasher::new();
-                while let Some(d) = next(conn)? {
-                    hasher.update(&d);
-                    file.write_all(&d).context("cannot store a file there")?;
-                }
-                drop(file);
-                if hasher.finalize().as_bytes() != &hash {
-                    let _ = std::fs::remove_file(&temp);
-                    return err(Kind::Checksum, "a file arrived damaged");
-                }
-                std::fs::rename(&temp, staging.path(&hash)).context("cannot store a file there")?;
+                    Frame::Message(_) => return err(Kind::Rejected, "unexpected message"),
+                },
+                Transfer::File(hash, size) => self.read_large(conn, hash, size)?,
             }
         }
+    }
+
+    /// Git checks the pack while more data arrives.
+    fn read_pack(&self, conn: &mut Conn) -> Result<Child> {
+        let mut child = self.git.unpack()?;
+        let mut stdin = child.stdin.take().expect("piped");
+        loop {
+            match conn.frame_in()? {
+                // A write error means Git stopped. Its message is read later.
+                Frame::Data(d) => {
+                    let _ = stdin.write_all(&d);
+                }
+                Frame::Message(m) => match decode(&m)? {
+                    Transfer::PackEnd => return Ok(child),
+                    Transfer::Cancel(e) => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err(e);
+                    }
+                    _ => return err(Kind::Rejected, "unexpected message"),
+                },
+            }
+        }
+    }
+
+    fn read_large(&self, conn: &mut Conn, hash: Hash, size: u64) -> Result<()> {
+        let f = self.wanted(&hash, size)?;
+        let temp = self.staging.temp();
+        let mut file = std::fs::File::create(&temp).context("cannot store a file there")?;
+        let mut hasher = blake3::Hasher::new();
+        let mut left = size;
+        while left > 0 {
+            match conn.frame_in()? {
+                Frame::Data(d) if !d.is_empty() && d.len() as u64 <= left => {
+                    left -= d.len() as u64;
+                    let (_, saved) = rayon::join(
+                        || {
+                            hasher.update(&d);
+                        },
+                        || file.write_all(&d),
+                    );
+                    saved.context("cannot store a file there")?;
+                }
+                Frame::Message(m) => match decode(&m)? {
+                    Transfer::Cancel(e) => return Err(e),
+                    _ => return err(Kind::Rejected, "unexpected message"),
+                },
+                _ => return err(Kind::Rejected, "unexpected data"),
+            }
+        }
+        scan::set_file_time(&file, f.mtime);
+        drop(file);
+        if hasher.finalize().as_bytes() != &hash {
+            let _ = std::fs::remove_file(&temp);
+            return err(Kind::Checksum, "a file arrived damaged");
+        }
+        std::fs::rename(&temp, self.staging.path(&hash)).context("cannot store a file there")?;
+        self.staging.add([hash]);
+        Ok(())
     }
 }
 

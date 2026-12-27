@@ -2,14 +2,18 @@
 
 use crate::error::{Error, Kind, Result, err};
 use crate::folder::{Folder, State};
-use crate::{git::Look, paths};
+use crate::paths;
+use crate::quick::{self, Item, Known, Now, settled};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, UNIX_EPOCH};
 
 pub type Hash = [u8; 32];
+
+/// Files up to this size are read into memory whole.
+pub const SMALL: u64 = 1 << 20;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FileEntry {
@@ -29,6 +33,8 @@ pub struct FileEntry {
 pub struct Scan {
     /// By `paths::key`.
     pub files: BTreeMap<String, FileEntry>,
+    /// Git's IDs for small files, by content.
+    pub blobs: HashMap<Hash, [u8; 20]>,
     pub secrets: Vec<String>,
     pub tracked_secrets: Vec<String>,
     /// Links, nested repos and names Windows cannot use, with the reason.
@@ -36,32 +42,32 @@ pub struct Scan {
 }
 
 pub fn stamp(path: &Path) -> std::io::Result<(u64, (i64, u32))> {
-    times(&std::fs::symlink_metadata(path)?)
-}
-
-fn times(m: &std::fs::Metadata) -> std::io::Result<(u64, (i64, u32))> {
-    let time = match m.modified()?.duration_since(UNIX_EPOCH) {
-        Ok(d) => (d.as_secs() as i64, d.subsec_nanos()),
-        // Before 1970: round down to whole seconds, which is precise enough.
-        Err(e) => (-(e.duration().as_secs() as i64) - 1, 0),
-    };
-    Ok((m.len(), time))
+    Ok(Item::of(path)?.stamp())
 }
 
 /// Gives a file its original time. Not being able to is harmless.
-pub fn set_time(path: &Path, (secs, nanos): (i64, u32)) {
+pub fn set_time(path: &Path, mtime: (i64, u32)) {
+    if let Ok(f) = std::fs::File::options().write(true).open(path) {
+        set_file_time(&f, mtime);
+    }
+}
+
+pub fn set_file_time(file: &std::fs::File, (secs, nanos): (i64, u32)) -> bool {
     let time = match u64::try_from(secs) {
         Ok(s) => UNIX_EPOCH.checked_add(Duration::from_secs(s) + Duration::from_nanos(nanos.into())),
         Err(_) => UNIX_EPOCH.checked_sub(Duration::from_secs(secs.unsigned_abs())),
     };
-    if let (Some(t), Ok(f)) = (time, std::fs::File::options().write(true).open(path)) {
-        let _ = f.set_modified(t);
-    }
+    time.is_some_and(|t| file.set_modified(t).is_ok())
 }
 
 pub fn hash_file(path: &Path) -> std::io::Result<Hash> {
     let mut h = blake3::Hasher::new();
-    h.update_reader(std::fs::File::open(path)?)?;
+    if std::fs::metadata(path)?.len() > SMALL {
+        // Uses every core.
+        h.update_mmap_rayon(path)?;
+    } else {
+        h.update(&std::fs::read(path)?);
+    }
     Ok(*h.finalize().as_bytes())
 }
 
@@ -69,16 +75,12 @@ pub fn hex(h: &Hash) -> String {
     blake3::Hash::from(*h).to_hex().to_string()
 }
 
-/// Hashes from the last scan, reused while size and time are the same.
-#[derive(Default, Serialize, Deserialize)]
-struct Cache(HashMap<String, (u64, (i64, u32), Hash)>);
-
-fn cache_file(folder: &Folder) -> std::path::PathBuf {
-    folder.data().join("hashes.bin")
-}
+/// Hash, Git ID, and whether the file was read just now.
+type Content = (Hash, Option<[u8; 20]>, bool);
 
 enum Found {
-    File(FileEntry),
+    /// The flag says that the file was read just now.
+    File(FileEntry, Option<[u8; 20]>, bool),
     Secret(String),
     Skipped(String, String),
     Failed(String),
@@ -86,8 +88,9 @@ enum Found {
 }
 
 /// `sending` leaves out conflict copies, which belong to this PC only.
-pub fn scan(folder: &Folder, look: &Look, state: &State, sending: bool, save: bool) -> Result<Scan> {
+pub fn scan(folder: &Folder, now: &mut Now, state: &State, sending: bool, save: bool) -> Result<Scan> {
     let mut scan = Scan::default();
+    let Now { look, listing, memory, changed, start, .. } = now;
     let dirty: HashSet<&str> = look.changes.iter().map(|(_, p)| p.as_str()).collect();
     let unresolved: HashSet<&str> =
         state.conflicts.iter().filter(|(copy, _)| folder.path.join(copy).exists()).map(|(_, original)| original.as_str()).collect();
@@ -99,12 +102,9 @@ pub fn scan(folder: &Folder, look: &Look, state: &State, sending: bool, save: bo
         .chain(look.others.iter().map(|p| (p.trim_end_matches('/'), p.ends_with('/'), false)))
         .filter(|(p, ..)| !ours(p))
         .collect();
-    let dirs: HashSet<&str> = candidates.iter().flat_map(|(p, ..)| p.match_indices('/').map(|(i, _)| &p[..i])).collect();
-    let linked: HashSet<&str> = dirs.into_par_iter().filter(|d| paths::is_link(&folder.path.join(d))).collect();
-
-    let cache: Cache = std::fs::read(cache_file(folder)).ok().and_then(|d| postcard::from_bytes(&d).ok()).unwrap_or_default();
-    // A file changed again within the clock's precision could keep its time.
-    let settled = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64 - 2;
+    let links: HashSet<&str> = listing.iter().filter(|(_, i)| i.kind == quick::Kind::Link).map(|(k, _)| k.as_str()).collect();
+    let in_repo = folder.repo;
+    let hashes = &memory.hashes;
     let found: Vec<Found> = candidates
         .into_par_iter()
         .map(|(path, nested, tracked)| {
@@ -112,17 +112,14 @@ pub fn scan(folder: &Folder, look: &Look, state: &State, sending: bool, save: bo
             if nested {
                 return skip("nested Git repo");
             }
-            let full = folder.path.join(path);
-            if path.match_indices('/').any(|(i, _)| linked.contains(&path[..i])) {
-                return skip("link");
-            }
-            let Ok(meta) = std::fs::symlink_metadata(&full) else { return Found::Nothing };
-            if meta.file_type().is_symlink() {
+            let key = paths::key(path);
+            if !links.is_empty() && key.match_indices('/').any(|(i, _)| links.contains(&key[..i])) {
                 return skip("link");
             }
             // A tracked file can be a folder now. What is inside is listed separately.
-            if !meta.is_file() {
-                return Found::Nothing;
+            let Some(item) = listing.get(&key).filter(|i| i.kind != quick::Kind::Folder) else { return Found::Nothing };
+            if item.kind == quick::Kind::Link {
+                return skip("link");
             }
             if let Err(e) = paths::check(path) {
                 return skip(&e.message);
@@ -133,34 +130,52 @@ pub fn scan(folder: &Folder, look: &Look, state: &State, sending: bool, save: bo
             if sending && !tracked && state.conflicts.contains_key(path) {
                 return Found::Nothing;
             }
-            let hash = |before| match cache.0.get(path) {
-                Some(c) if (c.0, c.1) == before => Ok(c.2),
-                _ => {
-                    let hash = hash_file(&full)?;
-                    if stamp(&full)? != before {
-                        return Err(std::io::Error::other("changing while being read"));
-                    }
-                    Ok(hash)
+            let before = item.stamp();
+            let read = || -> std::io::Result<Option<Content>> {
+                if let Some(k) = hashes.get(path).filter(|k| k.stamp == before) {
+                    return Ok(Some((k.hash, k.blob, false)));
                 }
+                let full = folder.path.join(path);
+                let result = if before.0 <= SMALL {
+                    let data = match std::fs::read(&full) {
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                        d => d?,
+                    };
+                    (*blake3::hash(&data).as_bytes(), in_repo.then(|| crate::gitfiles::blob_id(&data)), true)
+                } else {
+                    (hash_file(&full)?, None, true)
+                };
+                if stamp(&full)? != before {
+                    return Err(std::io::Error::other("changing while being read"));
+                }
+                Ok(Some(result))
             };
-            match times(&meta).and_then(|before| Ok((before, hash(before)?))) {
-                Ok(((size, mtime), hash)) => Found::File(FileEntry {
-                    path: path.into(),
-                    size,
-                    mtime,
-                    hash,
-                    tracked,
-                    clean: tracked && !dirty.contains(path),
-                    unresolved: unresolved.contains(path),
-                }),
+            match read() {
+                Ok(Some((hash, blob, read))) => {
+                    let f = FileEntry {
+                        path: path.into(),
+                        size: before.0,
+                        mtime: before.1,
+                        hash,
+                        tracked,
+                        clean: tracked && !dirty.contains(path),
+                        unresolved: unresolved.contains(path),
+                    };
+                    Found::File(f, blob, read)
+                }
+                Ok(None) => Found::Nothing,
                 Err(e) => Found::Failed(format!("{path} ({e})")),
             }
         })
         .collect();
-    let mut failed = vec![];
+    let (mut failed, mut any_read) = (vec![], false);
     for f in found {
         match f {
-            Found::File(f) => {
+            Found::File(f, blob, read) => {
+                any_read |= read;
+                if let Some(b) = blob {
+                    scan.blobs.insert(f.hash, b);
+                }
                 if f.tracked && paths::is_secret(&f.path) {
                     scan.tracked_secrets.push(f.path.clone());
                 }
@@ -178,15 +193,15 @@ pub fn scan(folder: &Folder, look: &Look, state: &State, sending: bool, save: bo
         let tail = if more > 0 { format!(", and {more} more") } else { String::new() };
         return err(Kind::Source, format!("cannot read: {}{tail}", failed.join(", ")));
     }
-    if save {
-        let entries = scan.files.values().filter(|f| f.mtime.0 < settled);
-        let new = Cache(entries.map(|f| (f.path.clone(), (f.size, f.mtime, f.hash))).collect());
-        if new.0 != cache.0
-            && let Ok(data) = postcard::to_stdvec(&new)
-        {
-            // Only saves time, so failing to write it does not matter.
-            let _ = std::fs::create_dir_all(folder.data());
-            let _ = crate::config::write_atomic(&cache_file(folder), &data);
+    if save && (*changed || any_read) {
+        let entries = scan.files.values().filter(|f| settled(f.mtime, *start));
+        let new: HashMap<String, Known> = entries
+            .map(|f| (f.path.clone(), Known { stamp: (f.size, f.mtime), hash: f.hash, blob: scan.blobs.get(&f.hash).copied() }))
+            .collect();
+        *changed |= new != memory.hashes;
+        memory.hashes = new;
+        if *changed {
+            memory.save(folder);
         }
     }
     Ok(scan)

@@ -14,6 +14,7 @@ Synced to laptop (D:\projects\shop) over lan in 0.4 s.
 
 - **Whole repos.** Branches, tags, stashes, staged changes and uncommitted work all arrive.
 - **Only what changed is sent.** Contents are compared by hash and verified on arrival.
+- **Fast.** On a test PC, a repo with 10,000 files syncs in about 0.2 s when nothing changed, 0.4 s after an edit and 0.9 s after a commit.
 - **Nothing is lost.** If both PCs changed a file, both versions are kept. Anything replaced or deleted is backed up first.
 - **Secrets stay put.** Ignored files, `.env` files and private keys are never sent or deleted.
 - **Private.** Connections are encrypted, and only PCs you paired can connect.
@@ -167,6 +168,7 @@ agentsend receive --uninstall       # remove the firewall rule and start at logi
 - Untracked files that look like secrets: `.env`, `*.pem`, `*.key`, `id_ed25519` and similar. **If Git already tracks such a file, it does sync**, because it is part of the history. You get a notice.
 - `.git/config` and Git hooks. A new repo gets its remote addresses, without passwords.
 - Empty folders, links, submodules and nested repos.
+- Renames that only change upper or lower case.
 
 Like Git, agentsend treats a file as unchanged while its size and modified time stay the same.
 

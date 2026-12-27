@@ -37,9 +37,14 @@ pub fn fingerprint(cert: &[u8]) -> String {
 }
 
 pub fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
-    let tmp = path.with_extension(format!("tmp{}", std::process::id()));
-    std::fs::write(&tmp, data).context(format!("cannot write {}", tmp.display()))?;
-    std::fs::rename(&tmp, path).context(format!("cannot write {}", path.display()))
+    static COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let n = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = path.with_extension(format!("tmp{}-{n}", std::process::id()));
+    let done = std::fs::write(&tmp, data).and_then(|_| std::fs::rename(&tmp, path));
+    if done.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    done.context(format!("cannot write {}", path.display()))
 }
 
 impl Config {

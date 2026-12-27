@@ -8,11 +8,13 @@ use crate::folder::Folder;
 use crate::git::{Git, RepoState};
 use crate::paths;
 use crate::plan::Op;
+use crate::quick::{self, Item, Now, Time};
 use crate::scan::{self, FileEntry, Hash, hash_file, hex};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const KEEP: usize = 10;
@@ -36,24 +38,61 @@ pub struct Backup {
     pub git: Option<(RepoState, RepoState)>,
 }
 
-/// Folder with verified incoming content, named by hash.
+/// Folder with verified incoming content.
 pub struct Staging {
     pub dir: PathBuf,
+    /// For a new folder: where each file belongs. They are stored in that
+    /// layout, so whole folders can be moved into place at once.
+    layout: Option<HashMap<Hash, String>>,
+    /// Complete files. Asking Windows for each one would be slow.
+    stored: Mutex<HashSet<Hash>>,
 }
 
 impl Staging {
     pub fn open(folder: &Folder) -> Result<Staging> {
         let dir = folder.data().join("staging");
         std::fs::create_dir_all(&dir).context("cannot create staging folder")?;
-        Ok(Staging { dir })
+        let mut staging = Staging { dir, layout: None, stored: Mutex::default() };
+        staging.stored = Mutex::new(staging.check());
+        Ok(staging)
+    }
+
+    fn tree(&self) -> PathBuf {
+        self.dir.join("tree")
+    }
+
+    /// Prepares to fill a folder that is still empty.
+    pub fn lay_out(&mut self, ops: &[Op]) -> Result<()> {
+        let files = placed_by_move(ops);
+        let folders: HashSet<PathBuf> = files.values().filter_map(|f| self.tree().join(&f.path).parent().map(Path::to_path_buf)).collect();
+        folders.par_iter().try_for_each(std::fs::create_dir_all).context("cannot create staging folder")?;
+        // Content left from an interrupted sync.
+        files.par_iter().try_for_each(|(hash, f)| {
+            if !self.has(hash) {
+                return Ok(());
+            }
+            let from = self.path(hash);
+            scan::set_time(&from, f.mtime);
+            std::fs::rename(from, self.tree().join(&f.path)).context("cannot stage a file")
+        })?;
+        self.layout = Some(files.into_iter().map(|(h, f)| (h, f.path.clone())).collect());
+        Ok(())
     }
 
     pub fn path(&self, hash: &Hash) -> PathBuf {
-        self.dir.join(hex(hash))
+        match self.layout.as_ref().and_then(|l| l.get(hash)) {
+            Some(rel) => self.tree().join(rel),
+            None => self.dir.join(hex(hash)),
+        }
     }
 
     pub fn has(&self, hash: &Hash) -> bool {
-        self.path(hash).exists()
+        self.stored.lock().unwrap().contains(hash)
+    }
+
+    /// Records that the content of a file is complete.
+    pub fn add(&self, hashes: impl IntoIterator<Item = Hash>) {
+        self.stored.lock().unwrap().extend(hashes);
     }
 
     /// Writes content under a temporary name, then moves it once verified.
@@ -69,6 +108,7 @@ impl Staging {
             // The source may be read-only, which would block moving it later.
             clear_readonly(&temp);
             std::fs::rename(&temp, self.path(hash)).context("cannot stage a file")?;
+            self.add([*hash]);
         } else {
             let _ = std::fs::remove_file(&temp);
         }
@@ -79,15 +119,77 @@ impl Staging {
         let _ = std::fs::remove_dir_all(&self.dir);
     }
 
-    /// Removes damaged or half-written files that an interrupted sync left.
-    pub fn check(&self) {
-        let all: Vec<PathBuf> = std::fs::read_dir(&self.dir).into_iter().flatten().flatten().map(|e| e.path()).collect();
-        all.par_iter().for_each(|p| {
-            let good = p.file_name().and_then(|n| n.to_str()).is_some_and(|n| hash_file(p).is_ok_and(|h| hex(&h) == n));
-            if !good {
-                let _ = std::fs::remove_file(p);
+    /// Keeps what an interrupted sync finished, and removes damaged files.
+    fn check(&self) -> HashSet<Hash> {
+        fn all(dir: &Path, out: &mut Vec<PathBuf>) {
+            for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+                if e.file_type().is_ok_and(|t| t.is_dir()) { all(&e.path(), out) } else { out.push(e.path()) }
+            }
+        }
+        let mut old = vec![];
+        all(&self.tree(), &mut old);
+        old.par_iter().for_each(|p| {
+            if let Ok(h) = hash_file(p) {
+                let _ = std::fs::rename(p, self.dir.join(hex(&h)));
             }
         });
+        let _ = std::fs::remove_dir_all(self.tree());
+        let mut files = vec![];
+        all(&self.dir, &mut files);
+        let keep = |p: &PathBuf| {
+            let hash = hash_file(p).ok().filter(|h| p.file_name().and_then(|n| n.to_str()) == Some(&hex(h)));
+            if hash.is_none() {
+                let _ = std::fs::remove_file(p);
+            }
+            hash
+        };
+        files.par_iter().filter_map(keep).collect()
+    }
+}
+
+/// Files with the same content share one staged file. The last one moves it,
+/// and the others get copies.
+pub fn placed_by_move(ops: &[Op]) -> HashMap<Hash, &FileEntry> {
+    ops.iter().filter_map(Op::incoming).map(|f| (f.hash, f)).collect()
+}
+
+/// Moves a folder into place, at once if nothing is in the way.
+fn move_tree(from: &Path, to: &Path) -> std::io::Result<()> {
+    for e in std::fs::read_dir(from)? {
+        let e = e?;
+        let target = to.join(e.file_name());
+        if !e.file_type()?.is_dir() {
+            move_new(&e.path(), &target)?;
+        } else if target.exists() || std::fs::rename(e.path(), &target).is_err() {
+            // For example while a virus scanner has a file inside open.
+            std::fs::create_dir_all(&target)?;
+            move_tree(&e.path(), &target)?;
+        }
+    }
+    Ok(())
+}
+
+/// What the caller already knows, to avoid asking Git or reading files again.
+#[derive(Default)]
+pub struct Facts<'a> {
+    pub now: Option<&'a Now>,
+    /// The folder holds no files yet, and the staging folder has the layout.
+    pub fresh: bool,
+    /// Size and time of files whose content will match the staged version.
+    pub matching: HashMap<String, (u64, Time)>,
+}
+
+impl Facts<'_> {
+    /// Details of those files, as they are now.
+    fn index_items(&self, root: &Path) -> HashMap<String, Item> {
+        let Some(now) = self.now.filter(|_| !self.matching.is_empty()) else { return HashMap::new() };
+        let Some(found) = quick::walk(root, &now.skip) else { return HashMap::new() };
+        self.matching
+            .iter()
+            .filter_map(|(path, stamp)| Some((path, stamp, found.items.get(&paths::key(path))?)))
+            .filter(|(_, stamp, item)| item.kind == quick::Kind::File && item.stamp() == **stamp)
+            .map(|(path, _, item)| (path.clone(), *item))
+            .collect()
     }
 }
 
@@ -163,6 +265,11 @@ fn backups_dir(folder: &Folder) -> PathBuf {
     folder.data().join("backups")
 }
 
+/// Changes whenever a sync or restore starts to change the folder.
+pub fn backups_item(folder: &Folder) -> Option<Item> {
+    Item::of(&backups_dir(folder)).ok()
+}
+
 impl Backup {
     fn dir(&self, folder: &Folder) -> PathBuf {
         backups_dir(folder).join(&self.id)
@@ -193,7 +300,8 @@ impl Backup {
     }
 
     fn remove(&self, folder: &Folder, git: &Git) -> Result<()> {
-        if self.git.is_some() {
+        // A state without commits or staged files needs no protection.
+        if self.git.as_ref().is_some_and(|(b, _)| !b.tips().is_empty() || !b.index.is_empty()) {
             git.unpin(&self.id)?;
         }
         std::fs::remove_dir_all(self.dir(folder)).context("cannot remove an old backup")
@@ -235,9 +343,10 @@ impl Drop for IndexLock {
     }
 }
 
-fn set_repo(git: &Git, from: &RepoState, to: &RepoState) -> Result<()> {
-    git.set_refs(&from.refs, &to.refs)?;
-    if from.head != to.head {
+/// `pins` protect the old state, and are set together with the first change.
+fn set_repo(git: &Git, pins: &str, from: &RepoState, to: &RepoState, known: impl FnOnce() -> HashMap<String, Item>) -> Result<()> {
+    git.set_refs(pins, &from.refs, &to.refs)?;
+    if !from.head.same_place(&to.head) {
         git.set_head(&to.head)?;
     }
     if from.stash != to.stash {
@@ -245,7 +354,7 @@ fn set_repo(git: &Git, from: &RepoState, to: &RepoState) -> Result<()> {
     }
     if from.index != to.index {
         let new = git.dir().join("agentsend/index.new");
-        git.write_index(&to.index, &new)?;
+        git.write_index(&to.index, &known(), &new)?;
         std::fs::rename(&new, git.dir().join("index")).context("cannot update staged files")?;
     }
     Ok(())
@@ -253,8 +362,7 @@ fn set_repo(git: &Git, from: &RepoState, to: &RepoState) -> Result<()> {
 
 /// Checks that every operation can work, before anything changes.
 pub fn preflight(folder: &Folder, ops: &[Op]) -> Result<()> {
-    let going: std::collections::HashSet<String> =
-        ops.iter().filter(|o| matches!(o, Op::Delete(_))).map(|o| paths::key(o.path())).collect();
+    let going: HashSet<String> = ops.iter().filter(|o| matches!(o, Op::Delete(_))).map(|o| paths::key(o.path())).collect();
     ops.par_iter().try_for_each(|op| {
         let Op::Add(f) = op else { return Ok(()) };
         let full = paths::join(&folder.path, &f.path)?;
@@ -276,7 +384,7 @@ pub fn preflight(folder: &Folder, ops: &[Op]) -> Result<()> {
     })
 }
 
-fn survivor(root: &Path, rel: &str, going: &std::collections::HashSet<String>) -> Option<String> {
+fn survivor(root: &Path, rel: &str, going: &HashSet<String>) -> Option<String> {
     for e in std::fs::read_dir(root.join(rel)).ok()?.flatten() {
         let path = format!("{rel}/{}", e.file_name().to_string_lossy());
         if e.file_type().is_ok_and(|t| t.is_dir()) {
@@ -298,8 +406,13 @@ pub fn apply(
     repo: Option<(&RepoState, &RepoState)>,
     staging: &Staging,
     reason: &str,
+    facts: &Facts,
 ) -> Result<Option<String>> {
-    preflight(folder, ops)?;
+    if !facts.fresh {
+        preflight(folder, ops)?;
+    } else if !is_empty(&folder.path) {
+        return err(Kind::Interrupted, "files appeared there during the sync. Nothing was applied");
+    }
     let (stamp, created) = now();
     let backup = Backup {
         id: format!("{stamp}-{}", crate::config::random_hex(2)),
@@ -329,15 +442,18 @@ pub fn apply(
         }
     };
     let result = (|| {
+        let mut pins = String::new();
         if let Some((before, _)) = repo {
             // Checked again under the lock, since the comparison took time.
-            if git.state()? != *before {
+            let same = facts.now.is_some_and(|n| n.same_git(git));
+            if !same && git.state()? != *before {
                 return err(Kind::Interrupted, "the other repo changed during the sync. Nothing was applied");
             }
-            git.pin(&backup.id, before, &git.dir().join("agentsend/index.pin"))?;
+            let staged = facts.now.is_none_or(|n| n.look.has_staged());
+            pins = git.pins(&backup.id, before, staged, &git.dir().join("agentsend/index.pin"))?;
         }
         backup.save(folder)?;
-        change(folder, git, ops, repo, staging, &backup)
+        change(folder, git, ops, repo, staging, &backup, facts, &pins)
     })();
     drop(lock);
     if let Err(e) = result {
@@ -362,6 +478,7 @@ pub fn apply(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn change(
     folder: &Folder,
     git: &Git,
@@ -369,6 +486,8 @@ fn change(
     repo: Option<(&RepoState, &RepoState)>,
     staging: &Staging,
     backup: &Backup,
+    facts: &Facts,
+    pins: &str,
 ) -> Result<()> {
     let root = &folder.path;
     ops.par_iter().try_for_each(|op| {
@@ -385,36 +504,41 @@ fn change(
         crash_point("moved");
         Ok(())
     })?;
-    // Files with the same content share one staged file. The last one moves it.
-    let mut last: HashMap<Hash, &str> = HashMap::new();
+    let last = placed_by_move(ops);
     let incoming: Vec<&FileEntry> = ops.iter().filter_map(Op::incoming).collect();
-    for f in &incoming {
-        last.insert(f.hash, &f.path);
-        let to = root.join(&f.path);
-        if to.is_dir() {
-            // Only folders that became empty reach this point, as `preflight` checked.
-            remove_empty_tree(&to);
-        }
-    }
-    let (movers, copiers): (Vec<&FileEntry>, Vec<_>) = incoming.into_iter().partition(|f| last[&f.hash] == f.path);
-    let place = |f: &FileEntry, copy: bool| -> Result<()> {
-        let to = paths::join(root, &f.path)?;
-        parent(&to)?;
-        let mut from = staging.path(&f.hash);
-        if copy {
-            let temp = staging.temp();
-            std::fs::copy(&from, &temp).context("cannot copy a file")?;
-            from = temp;
-        }
-        scan::set_time(&from, f.mtime);
-        move_new(&from, &to).map_err(|e| Error::new(Kind::Busy, format!("cannot write {}: {e}. Nothing was applied", f.path)))
+    let (movers, copiers): (Vec<&FileEntry>, Vec<_>) = incoming.iter().partition(|f| last[&f.hash].path == f.path);
+    let busy = |f: &FileEntry, e| Error::new(Kind::Busy, format!("cannot write {}: {e}. Nothing was applied", f.path));
+    let copy = |f: &FileEntry, to: &Path| -> Result<()> {
+        parent(to)?;
+        let temp = staging.temp();
+        std::fs::copy(staging.path(&f.hash), &temp).context("cannot copy a file")?;
+        scan::set_time(&temp, f.mtime);
+        move_new(&temp, to).map_err(|e| busy(f, e))
     };
-    copiers.par_iter().try_for_each(|f| place(f, true))?;
-    movers.par_iter().try_for_each(|f| place(f, false))?;
+    if facts.fresh {
+        copiers.par_iter().try_for_each(|f| copy(f, &staging.tree().join(&f.path)))?;
+        move_tree(&staging.tree(), root).map_err(|e| Error::new(Kind::Busy, format!("cannot write files: {e}. Nothing was applied")))?;
+    } else {
+        for f in &incoming {
+            let to = root.join(&f.path);
+            if to.is_dir() {
+                // Only folders that became empty reach this point, as `preflight` checked.
+                remove_empty_tree(&to);
+            }
+        }
+        copiers.par_iter().try_for_each(|f| copy(f, &paths::join(root, &f.path)?))?;
+        movers.par_iter().try_for_each(|f| {
+            let to = paths::join(root, &f.path)?;
+            parent(&to)?;
+            let from = staging.path(&f.hash);
+            scan::set_time(&from, f.mtime);
+            move_new(&from, &to).map_err(|e| busy(f, e))
+        })?;
+    }
     #[cfg(debug_assertions)]
     crash_point("files");
     if let Some((before, after)) = repo {
-        set_repo(git, before, after)?;
+        set_repo(git, pins, before, after, || facts.index_items(&folder.path))?;
     }
     #[cfg(debug_assertions)]
     crash_point("git");
@@ -427,6 +551,12 @@ fn crash_point(name: &str) {
     if std::env::var("AGENTSEND_TEST_CRASH").is_ok_and(|v| v == name) {
         std::process::exit(99);
     }
+}
+
+/// True if there is nothing except Git's and our own data.
+pub fn is_empty(root: &Path) -> bool {
+    std::fs::read_dir(root)
+        .is_ok_and(|d| d.flatten().all(|e| e.file_name().eq_ignore_ascii_case(".git") || e.file_name().eq_ignore_ascii_case(".agentsend")))
 }
 
 fn remove_empty_tree(dir: &Path) {
@@ -469,7 +599,7 @@ fn rollback(folder: &Folder, git: &Git, backup: &Backup) -> Result<()> {
     if let Some((before, _)) = &backup.git {
         let current = git.state()?;
         if current != *before {
-            set_repo(git, &current, before)?;
+            set_repo(git, "", &current, before, HashMap::new)?;
         }
     }
     backup.remove(folder, git)
@@ -584,7 +714,7 @@ pub fn restore(folder: &Folder, git: &Git, id: &str) -> Result<Restored> {
         None => None,
     };
     let pair = repo.as_ref().map(|(a, b)| (a, b));
-    out.undo_id = apply(folder, git, &ops, pair, &staging, &format!("restore {id}"))?;
+    out.undo_id = apply(folder, git, &ops, pair, &staging, &format!("restore {id}"), &Facts::default())?;
     staging.clear();
     // The next sync must compare again instead of trusting what it last saw.
     let mut state = folder.state()?;

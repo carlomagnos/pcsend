@@ -77,10 +77,21 @@ Files already tracked by Git do sync even if they look like secrets, with a warn
 ## Transfer
 
 1. The sender lists and hashes its files with BLAKE3. Hashes are remembered, and reused while a file's size and time stay the same.
-2. The receiver compares them with its own files and answers with a plan.
-3. Only missing content is sent. Content the receiver already has under another name is copied locally.
+2. Both PCs split their file list into 256 parts and compare a digest of each. Only parts that differ are sent. The receiver answers with a plan.
+3. Only missing content is sent, compressed when that helps. Small files travel in batches. Content the receiver already has under another name is copied locally.
 4. Files are staged and verified. An interrupted sync keeps finished files, so the next run continues from there. A file cut off halfway is sent again.
 5. If anything changed on either PC in the meantime, nothing is applied.
+
+## Speed
+
+Starting Git and opening files are the slow parts on Windows, so a sync avoids both:
+
+- **Listing.** Reading a folder returns the size and time of every file in it at once. If those and Git's own files are the same as last time, Git's last answer still holds.
+- **Edits and commits.** `quick.rs` works out the new state itself for ordinary edits, deletions, commits and branch changes. It asks Git about new files, and leaves anything unusual to Git: staged changes, filters, Windows line endings in changed files, conflicts, hidden index flags, or a changed ignore rule.
+- **First sync.** File contents are sent once. The receiver builds Git's objects and index from them, Git verifies the objects, and Git checks that the history is complete. A new folder is prepared next to its final place and moved in as whole folders.
+- **Head start.** The receiver looks at its folder while the sender still reads its own.
+
+None of this decides what is safe to replace. Just before applying, both PCs check again that nothing changed. In test builds, every answer from `quick.rs` is compared with real Git (`AGENTSEND_TEST_COMPARE`), and `tests/speed.rs` runs it through 30 kinds of change.
 
 ## Module map
 
@@ -93,6 +104,8 @@ Files already tracked by Git do sync even if they look like secrets, with a warn
 | `proto.rs` | Messages |
 | `scan.rs`, `paths.rs` | Listing, ignore and secret rules, safe paths |
 | `git.rs` | Every call to Git |
+| `quick.rs` | Notices changes without starting Git |
+| `gitfiles.rs` | Reads and writes Git's own files |
 | `plan.rs` | The rules above, as pure functions |
 | `client.rs`, `server.rs` | The two sides of a sync |
 | `apply.rs` | Backup, apply, rollback, restore |

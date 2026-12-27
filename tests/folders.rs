@@ -268,7 +268,7 @@ fn interrupted_transfer_continues() {
     let (a, mut b) = two();
     for i in 0..40 {
         // Over 1 MB each, so they are sent one after another.
-        a.write(&format!("app/f{i:02}"), vec![i as u8; 6_000_000]);
+        a.write(&format!("app/f{i:02}"), noise(i, 6_000_000));
     }
     let mut sync = a
         .command(&a.at("app"), &["sync", "laptop", "--overwrite"])
@@ -277,7 +277,10 @@ fn interrupted_transfer_continues() {
         .spawn()
         .unwrap();
     let staging = b.at("app/.agentsend/staging");
-    let finished = || std::fs::read_dir(&staging).into_iter().flatten().flatten().filter(|e| e.path().extension().is_none()).count();
+    let finished = || {
+        let dirs = [staging.clone(), staging.join("tree")];
+        dirs.iter().flat_map(std::fs::read_dir).flatten().flatten().filter(|e| e.path().is_file() && e.path().extension().is_none()).count()
+    };
     while finished() < 3 {
         assert!(sync.try_wait().unwrap().is_none(), "finished too soon");
         std::thread::sleep(std::time::Duration::from_millis(2));
@@ -289,5 +292,5 @@ fn interrupted_transfer_continues() {
     b.receive();
     let v = a.sync("app", &b, &["--overwrite"]).ok();
     assert!(v["bytes_sent"].as_u64().unwrap() < (41 - kept) * 6_000_000, "{kept} kept: {}", v["bytes_sent"]);
-    assert_eq!(std::fs::read(b.at("app/f39")).unwrap(), vec![39u8; 6_000_000]);
+    assert_eq!(std::fs::read(b.at("app/f39")).unwrap(), noise(39, 6_000_000));
 }

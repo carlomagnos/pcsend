@@ -70,7 +70,19 @@ pub fn serve(config: &Config) -> Result<()> {
     let stop = config.home.join("receive.stop");
     let _ = std::fs::remove_file(&stop);
     let listener = net::listen(port)?;
-    listener.set_nonblocking(true).context("cannot listen")?;
+    let (tx, incoming) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        loop {
+            match listener.accept() {
+                Ok(c) => {
+                    if tx.send(c).is_err() {
+                        return;
+                    }
+                }
+                Err(_) => std::thread::sleep(Duration::from_millis(25)),
+            }
+        }
+    });
     let _announcement = net::announce(RECEIVE_SERVICE, &id.fingerprint[..16], &config.name()?, port);
     let exe = std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default();
     let info = Running { pid: std::process::id(), port, exe };
@@ -85,10 +97,7 @@ pub fn serve(config: &Config) -> Result<()> {
             log(config, "stopped");
             return Ok(());
         }
-        let Ok((sock, addr)) = listener.accept() else {
-            std::thread::sleep(Duration::from_millis(25));
-            continue;
-        };
+        let Ok((sock, addr)) = incoming.recv_timeout(Duration::from_millis(100)) else { continue };
         if !net::allowed(addr.ip()) || active.load(Ordering::SeqCst) >= MAX_CONNECTIONS || stop.exists() {
             continue;
         }

@@ -15,6 +15,8 @@ use std::time::{Duration, Instant};
 pub const RECEIVE_SERVICE: &str = "_agentsend._tcp.local.";
 pub const PAIR_SERVICE: &str = "_agentsend-pair._tcp.local.";
 const MAX_FRAME: usize = 512 << 20;
+/// Messages longer than this are compressed.
+const PACK_ABOVE: usize = 4 << 10;
 const WRITE_BUFFER: usize = 256 << 10;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -143,7 +145,15 @@ impl Conn {
     /// Queues a message. Call `flush` before waiting for an answer.
     pub fn queue<T: Serialize>(&mut self, msg: &T) -> Result<()> {
         let data = postcard::to_stdvec(msg).map_err(|e| Error::new(Kind::Internal, e.to_string()))?;
-        self.frame(0, &data)
+        match (data.len() > PACK_ABOVE).then(|| pack(&data)).flatten() {
+            Some(small) => self.frame(2, &small),
+            None => self.frame(0, &data),
+        }
+    }
+
+    /// Sends data that `pack` compressed. It arrives as it was before.
+    pub fn packed(&mut self, data: &[u8]) -> Result<()> {
+        self.frame(3, data)
     }
 
     pub fn data(&mut self, data: &[u8]) -> Result<()> {
@@ -177,6 +187,8 @@ impl Conn {
         match head[0] {
             0 => Ok(Frame::Message(data)),
             1 => Ok(Frame::Data(data)),
+            2 => Ok(Frame::Message(unpack(&data)?)),
+            3 => Ok(Frame::Data(unpack(&data)?)),
             _ => err(Kind::Rejected, "unknown message"),
         }
     }
@@ -207,6 +219,28 @@ impl Conn {
             drain(copy);
         }
     }
+}
+
+/// Compresses data, with its length in front. `None` if that hardly helps.
+pub fn pack(data: &[u8]) -> Option<Vec<u8>> {
+    let small = zstd::bulk::compress(data, 1).ok()?;
+    if small.len() + small.len() / 16 > data.len() {
+        return None;
+    }
+    let mut out = (data.len() as u32).to_le_bytes().to_vec();
+    out.extend_from_slice(&small);
+    Some(out)
+}
+
+pub fn unpack(data: &[u8]) -> Result<Vec<u8>> {
+    let bad = || Error::new(Kind::Rejected, "damaged data");
+    let (len, data) = data.split_first_chunk::<4>().ok_or_else(bad)?;
+    let len = u32::from_le_bytes(*len) as usize;
+    if len > MAX_FRAME {
+        return Err(bad());
+    }
+    let out = zstd::bulk::decompress(data, len).map_err(|_| bad())?;
+    if out.len() == len { Ok(out) } else { Err(bad()) }
 }
 
 /// Closing with unread data makes Windows drop what we sent last.

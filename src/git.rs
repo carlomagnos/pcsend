@@ -3,14 +3,16 @@
 //! Hooks are always disabled, and Git never writes working files for us.
 
 use crate::error::{Context, Error, Kind, Result, err};
+use crate::quick::Item;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 
 pub const BACKUP_REFS: &str = "refs/agentsend/backup/";
+pub const NOT_SYNCED: [&str; 4] = [BACKUP_REFS, "refs/bisect/", "refs/worktree/", "refs/rewritten/"];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Head {
@@ -20,6 +22,20 @@ pub enum Head {
 }
 
 impl Head {
+    /// The branch a repo without commits is on.
+    pub fn unborn(work: &Path) -> Head {
+        let text = std::fs::read_to_string(work.join(".git/HEAD")).unwrap_or_default();
+        Head::Branch(text.trim().strip_prefix("ref: ").unwrap_or("refs/heads/main").into(), None)
+    }
+
+    /// True if both are on the same branch, whatever its commit is.
+    pub fn same_place(&self, other: &Head) -> bool {
+        match (self, other) {
+            (Head::Branch(a, _), Head::Branch(b, _)) => a == b,
+            _ => self == other,
+        }
+    }
+
     pub fn commit(&self) -> Option<&str> {
         match self {
             Head::Branch(_, c) => c.as_deref(),
@@ -47,7 +63,7 @@ pub struct RepoState {
 }
 
 /// Files and state, read in one go.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Look {
     pub state: Option<RepoState>,
     /// In the index. True marks a submodule.
@@ -56,6 +72,18 @@ pub struct Look {
     pub others: Vec<String>,
     /// Uncommitted changes: two-letter code and path.
     pub changes: Vec<(String, String)>,
+    /// Folders and files that match an ignore rule.
+    pub ignored: Vec<String>,
+    /// Marked so that Git does not report changes to them.
+    pub unwatched: Vec<String>,
+    /// Names and addresses, without saved passwords.
+    pub remotes: Vec<(String, String)>,
+}
+
+/// Files whose settings decide what Git answers, and the remotes among them.
+pub struct Settings {
+    pub files: Vec<PathBuf>,
+    pub remotes: Vec<(String, String)>,
 }
 
 impl Look {
@@ -70,6 +98,18 @@ pub struct Lost {
     pub subject: String,
     pub branch: String,
 }
+
+/// Parsed `git status` output.
+struct Status {
+    look: Look,
+    commit: Option<String>,
+    branch: Option<String>,
+    /// From `git add -N`: listed, but without content yet.
+    contentless: HashSet<String>,
+}
+
+const STATUS: [&str; 8] =
+    ["status", "--porcelain=v2", "--branch", "-z", "-uall", "--no-renames", "--ignore-submodules=all", "--ignored=matching"];
 
 pub struct Git {
     work: PathBuf,
@@ -217,6 +257,7 @@ impl Git {
             "gc.auto=0",
             "maintenance.auto=false",
             "log.showSignature=false",
+            "core.logAllRefUpdates=true",
         ] {
             c.args(["-c", setting]);
         }
@@ -243,7 +284,7 @@ impl Git {
         if out.status.code().is_some_and(|c| ok_codes.contains(&c)) {
             return Ok(out.stdout);
         }
-        let what = c.get_args().skip(15).take(2).map(|a| a.to_string_lossy().into_owned()).collect::<Vec<_>>().join(" ");
+        let what = c.get_args().skip(17).take(2).map(|a| a.to_string_lossy().into_owned()).collect::<Vec<_>>().join(" ");
         err(Kind::Internal, format!("git {what} failed: {}", String::from_utf8_lossy(&out.stderr).trim()))
     }
 
@@ -260,32 +301,98 @@ impl Git {
     }
 
     pub fn dir(&self) -> PathBuf {
-        self.work.join(".git")
+        self.shadow.clone().unwrap_or_else(|| self.work.join(".git"))
+    }
+
+    pub fn settings(&self) -> Result<Settings> {
+        let out = self.run(&["config", "--list", "--show-origin", "-z"])?;
+        let home = PathBuf::from(std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).unwrap_or_default());
+        let xdg = std::env::var_os("XDG_CONFIG_HOME").map_or_else(|| home.join(".config"), PathBuf::from).join("git");
+        // Listed even if missing, so creating one is noticed.
+        let mut files = vec![home.join(".gitconfig"), xdg.join("config"), xdg.join("ignore"), xdg.join("attributes")];
+        let mut remotes = vec![];
+        let mut parts = out.split('\0');
+        while let (Some(origin), Some(setting)) = (parts.next(), parts.next()) {
+            if let Some(f) = origin.strip_prefix("file:") {
+                files.push(self.work.join(f));
+            }
+            let (key, value) = setting.split_once('\n').unwrap_or((setting, ""));
+            if key == "core.excludesfile" || key == "core.attributesfile" {
+                files.push(value.strip_prefix("~/").map_or_else(|| self.work.join(value), |v| home.join(v)));
+            } else if let Some(name) = key.strip_prefix("remote.").and_then(|k| k.strip_suffix(".url"))
+                && let Some(url) = clean_url(value)
+                && !remotes.iter().any(|(n, _)| n == name)
+            {
+                remotes.push((name.to_string(), url));
+            }
+        }
+        files.sort();
+        files.dedup();
+        Ok(Settings { files, remotes })
     }
 
     // ---- files ----
 
     pub fn look(&self) -> Result<Look> {
-        let list = |out: String| out.split('\0').filter(|p| !p.is_empty()).map(String::from).collect();
-        if self.shadow.is_some() {
-            let others = list(self.run(&["ls-files", "--others", "--exclude-standard", "-z"])?);
-            return Ok(Look { others, ..Look::default() });
-        }
         let (status, index, refs) = std::thread::scope(|s| {
-            let status =
-                s.spawn(|| self.run(&["status", "--porcelain=v2", "--branch", "-z", "-uall", "--no-renames", "--ignore-submodules=all"]));
-            let index = s.spawn(|| self.run(&["ls-files", "-s", "-z"]));
-            let refs = self.run(&["for-each-ref", "--format=%(refname)%00%(objectname)%00%(symref)"]);
+            let status = s.spawn(|| self.run(&STATUS));
+            let plain = self.shadow.is_some();
+            let index = s.spawn(move || if plain { Ok(String::new()) } else { self.run(&["ls-files", "-s", "-v", "-z"]) });
+            let refs =
+                if plain { Ok(String::new()) } else { self.run(&["for-each-ref", "--format=%(refname)%00%(objectname)%00%(symref)"]) };
             (status.join().expect("no panic"), index.join().expect("no panic"), refs)
         });
         let (status, index, refs) = (status?, index?, refs?);
 
+        let Status { mut look, commit, branch, contentless } = self.read_status(&status)?;
+        if self.shadow.is_some() {
+            look.changes.clear();
+            return Ok(look);
+        }
+        // Each line starts with a letter: H means nothing special.
+        let mut plain = String::with_capacity(index.len());
+        for line in index.split_inclusive('\0') {
+            let (tag, rest) = line.split_at_checked(2).unwrap_or(("", line));
+            if tag != "H " {
+                look.unwatched.extend(rest.split_once('\t').map(|(_, p)| p.trim_end_matches('\0').to_string()));
+            }
+            plain.push_str(rest);
+        }
+        let index = plain;
+        look.tracked = index_entries(&index).map(|(path, meta)| (path.to_string(), meta.starts_with("160000"))).collect();
+        let head = match (branch, commit) {
+            (Some(b), c) => Head::Branch(b, c),
+            (None, Some(c)) => Head::Detached(c),
+            (None, None) => return err(Kind::Source, "cannot tell which commit is checked out"),
+        };
+        let mut state = RepoState { head, refs: BTreeMap::new(), stash: vec![], index: String::new() };
+        for line in refs.lines() {
+            let mut p = line.split('\0');
+            let (Some(name), Some(sha), Some(symbolic)) = (p.next(), p.next(), p.next()) else { continue };
+            if name == "refs/stash" {
+                state.stash = self.stash()?;
+            } else if symbolic.is_empty() && !NOT_SYNCED.iter().any(|s| name.starts_with(s)) {
+                state.refs.insert(name.into(), sha.into());
+            }
+        }
+        state.index = index
+            .split_inclusive('\0')
+            .filter(|e| e.split_once('\t').is_some_and(|(_, p)| !contentless.contains(p.trim_end_matches('\0'))))
+            .collect();
+        look.state = Some(state);
+        Ok(look)
+    }
+
+    fn read_status(&self, status: &str) -> Result<Status> {
         let mut look = Look::default();
         let (mut commit, mut branch) = (None, None);
         // `git add -N` entries have no content yet. They arrive as untracked files.
         let mut contentless = HashSet::new();
         for line in status.split('\0').filter(|l| l.len() > 2) {
             let rest = &line[2..];
+            if line.starts_with(['?', '!']) && rest.get(..11).is_some_and(|p| p.eq_ignore_ascii_case(".agentsend/")) {
+                continue;
+            }
             match line.as_bytes()[0] {
                 b'#' => {
                     if let Some(oid) = rest.strip_prefix("branch.oid ") {
@@ -307,32 +414,28 @@ impl Git {
                     look.changes.push(("??".into(), rest.into()));
                     look.others.push(rest.into());
                 }
+                b'!' => look.ignored.push(rest.into()),
                 b'u' => return err(Kind::Busy, format!("{} has merge conflicts that are not resolved yet", self.work.display())),
                 _ => {}
             }
         }
-        look.tracked = index_entries(&index).map(|(path, meta)| (path.to_string(), meta.starts_with("160000"))).collect();
-        let head = match (branch, commit) {
-            (Some(b), c) => Head::Branch(b, c),
-            (None, Some(c)) => Head::Detached(c),
-            (None, None) => return err(Kind::Source, "cannot tell which commit is checked out"),
-        };
-        let skip = [BACKUP_REFS, "refs/bisect/", "refs/worktree/", "refs/rewritten/"];
-        let mut state = RepoState { head, refs: BTreeMap::new(), stash: vec![], index: String::new() };
-        for line in refs.lines() {
-            let mut p = line.split('\0');
-            let (Some(name), Some(sha), Some(symbolic)) = (p.next(), p.next(), p.next()) else { continue };
-            if name == "refs/stash" {
-                state.stash = self.stash()?;
-            } else if symbolic.is_empty() && !skip.iter().any(|s| name.starts_with(s)) {
-                state.refs.insert(name.into(), sha.into());
-            }
+        Ok(Status { look, commit, branch, contentless })
+    }
+
+    /// Looks at a few paths only, given in any case.
+    pub fn look_at(&self, paths: &HashSet<&str>) -> Result<Look> {
+        let mut args = STATUS.to_vec();
+        args.push("--");
+        let exact: Vec<String> = paths.iter().map(|p| format!(":(top,literal,icase){p}")).collect();
+        args.extend(exact.iter().map(String::as_str));
+        let status = self.read_status(&self.run(&args)?)?;
+        if !status.contentless.is_empty() {
+            return err(Kind::Internal, "needs a full look");
         }
-        state.index = index
-            .split_inclusive('\0')
-            .filter(|e| e.split_once('\t').is_some_and(|(_, p)| !contentless.contains(p.trim_end_matches('\0'))))
-            .collect();
-        look.state = Some(state);
+        let mut look = status.look;
+        if self.shadow.is_some() {
+            look.changes.clear();
+        }
         Ok(look)
     }
 
@@ -401,7 +504,11 @@ impl Git {
 
     /// The subset of these commits that exist here.
     pub fn known<'a>(&self, shas: impl IntoIterator<Item = &'a str>) -> Result<HashSet<String>> {
-        let input: String = shas.into_iter().map(|s| format!("{s}\n")).collect();
+        let shas: Vec<&str> = shas.into_iter().collect();
+        if let Some(found) = crate::gitfiles::exist(&self.dir().join("objects"), &shas) {
+            return Ok(found);
+        }
+        let input: String = shas.iter().map(|s| format!("{s}\n")).collect();
         if input.is_empty() {
             return Ok(HashSet::new());
         }
@@ -411,7 +518,9 @@ impl Git {
 
     /// True if everything in `old` is already part of `new`.
     pub fn contains(&self, new: &str, old: &str) -> bool {
-        new == old || self.ok(&["merge-base", "--is-ancestor", old, new])
+        new == old
+            || crate::gitfiles::is_recent_ancestor(&self.dir().join("objects"), old, new)
+            || self.ok(&["merge-base", "--is-ancestor", old, new])
     }
 
     /// Commits on these refs that are not part of `known`.
@@ -437,7 +546,10 @@ impl Git {
     }
 
     /// Objects that are staged but not committed.
-    fn staged_blobs(&self, state: &RepoState) -> Result<Vec<String>> {
+    fn staged_blobs(&self, state: &RepoState, look: &Look) -> Result<Vec<String>> {
+        if !look.has_staged() {
+            return Ok(vec![]);
+        }
         if state.head.commit().is_none() {
             return Ok(index_entries(&state.index)
                 .filter(|(_, m)| !m.starts_with("160000"))
@@ -455,29 +567,35 @@ impl Git {
             .collect())
     }
 
-    /// Opens recent object files in parallel. Windows scans each new file the first
-    /// time it is opened, and Git would wait for those scans one after another.
-    pub fn warm_up(&self) {
-        use rayon::prelude::*;
-        let dirs: Vec<PathBuf> = std::fs::read_dir(self.dir().join("objects"))
-            .into_iter()
-            .flatten()
-            .flatten()
-            .filter(|e| e.file_name().len() == 2)
-            .map(|e| e.path())
-            .collect();
-        dirs.par_iter().flat_map_iter(|d| std::fs::read_dir(d).into_iter().flatten().flatten()).for_each(|e| {
-            let _ = std::fs::File::open(e.path());
-        });
-    }
-
-    /// Starts writing a pack with everything in `state` that `theirs` does not cover.
-    pub fn pack(&self, state: &RepoState, theirs: &[String]) -> Result<std::process::Child> {
+    /// What `state` needs that `theirs` does not cover, as input for Git.
+    pub fn wanted(&self, state: &RepoState, look: &Look, theirs: &[String]) -> Result<String> {
         let mut input: String = state.tips().iter().map(|s| format!("{s}\n")).collect();
-        input.extend(self.staged_blobs(state)?.iter().map(|s| format!("{s}\n")));
+        input.extend(self.staged_blobs(state, look)?.iter().map(|s| format!("{s}\n")));
         let common = self.known(theirs.iter().map(String::as_str))?;
         input.extend(common.iter().map(|s| format!("^{s}\n")));
-        let mut c = self.command(&["pack-objects", "--revs", "--stdout", "--thin", "--delta-base-offset", "-q"]);
+        Ok(input)
+    }
+
+    /// IDs of all objects in `wanted`.
+    pub fn objects(&self, wanted: &str) -> Result<Vec<String>> {
+        let out = self.run_in(&["rev-list", "--objects", "--no-object-names", "--stdin"], wanted)?;
+        Ok(out.lines().map(String::from).collect())
+    }
+
+    /// Fails unless every object that `wanted` needs is here.
+    pub fn check_complete(&self, wanted: &str) -> Result<()> {
+        self.run_in(&["rev-list", "--objects", "--quiet", "--stdin"], wanted)
+            .map(|_| ())
+            .map_err(|e| Error::new(Kind::Checksum, format!("the history is incomplete: {}", e.message)))
+    }
+
+    /// Starts writing a pack of object IDs, or of all that `wanted` needs.
+    pub fn pack(&self, input: String, wanted: bool) -> Result<std::process::Child> {
+        let mut args = vec!["pack-objects", "--stdout", "--delta-base-offset", "-q"];
+        if wanted {
+            args.extend(["--revs", "--thin"]);
+        }
+        let mut c = self.command(&args);
         c.stdin(Stdio::piped()).stderr(Stdio::null());
         let mut child = c.spawn().context("cannot run Git")?;
         let mut stdin = child.stdin.take().expect("piped");
@@ -509,19 +627,6 @@ impl Git {
         Ok(())
     }
 
-    /// Remote names and addresses, without any saved passwords.
-    pub fn remotes(&self) -> Vec<(String, String)> {
-        self.run(&["config", "--get-regexp", r"^remote\..*\.url$"])
-            .unwrap_or_default()
-            .lines()
-            .filter_map(|l| l.split_once(' '))
-            .filter_map(|(k, url)| {
-                let name = k.strip_prefix("remote.")?.strip_suffix(".url")?;
-                Some((name.to_string(), clean_url(url)?))
-            })
-            .collect()
-    }
-
     /// Branches checked out in other worktrees of this repo.
     pub fn other_worktree_branches(&self) -> Result<Vec<String>> {
         if !self.dir().join("worktrees").exists() {
@@ -537,7 +642,8 @@ impl Git {
     }
 
     /// Moves refs from `before` to `after`. Fails if one changed in between.
-    pub fn set_refs(&self, before: &BTreeMap<String, String>, after: &BTreeMap<String, String>) -> Result<()> {
+    /// `first` is added to the first group of changes.
+    pub fn set_refs(&self, first: &str, before: &BTreeMap<String, String>, after: &BTreeMap<String, String>) -> Result<()> {
         // Deleting first makes room, for example when `a` becomes `a/b`.
         let gone: String = before.iter().filter(|(n, _)| !after.contains_key(*n)).map(|(n, old)| format!("delete {n}\0{old}\0")).collect();
         let set: String = after
@@ -548,9 +654,10 @@ impl Git {
                 format!("update {n}\0{new}\0{}\0", before.get(n).unwrap_or(&zero))
             })
             .collect();
-        for input in [gone, set] {
+        let steps = if gone.is_empty() { [format!("{first}{set}"), gone] } else { [format!("{first}{gone}"), set] };
+        for input in steps {
             if !input.is_empty() {
-                self.run_in(&["update-ref", "--no-deref", "--create-reflog", "-z", "--stdin"], &input)?;
+                self.run_in(&["update-ref", "--no-deref", "-z", "--stdin"], &input)?;
             }
         }
         Ok(())
@@ -573,38 +680,46 @@ impl Git {
     }
 
     /// Writes a new index into `file`, which must be in the `.git` folder.
-    pub fn write_index(&self, listing: &str, file: &Path) -> Result<()> {
+    /// `known` has details of files whose content matches their entry.
+    pub fn write_index(&self, listing: &str, known: &HashMap<String, Item>, file: &Path) -> Result<()> {
         let _ = std::fs::remove_file(file);
         let with = |args: &[&str]| {
             let mut c = self.command(args);
             c.env("GIT_INDEX_FILE", file);
             c
         };
-        self.exec(with(&["read-tree", "--empty"]), None, &[0])?;
-        self.exec(with(&["update-index", "-z", "--index-info"]), Some(listing.as_bytes()), &[0])?;
+        let entries = index_entries(listing).count();
+        if index_entries(listing).all(|(_, m)| m.split(' ').nth(1).is_some_and(|id| id.len() == 40)) {
+            crate::gitfiles::write_index(listing, |p| known.get(p).copied(), file)?;
+            if known.len() == entries {
+                return Ok(());
+            }
+        } else {
+            self.exec(with(&["read-tree", "--empty"]), None, &[0])?;
+            self.exec(with(&["update-index", "-z", "--index-info"]), Some(listing.as_bytes()), &[0])?;
+        }
         // Records file times, so the next `git status` is fast.
         self.exec(with(&["update-index", "-q", "--refresh"]), None, &[0, 1]).map(|_| ())
     }
 
-    /// Keeps commits and staged content safe from `git gc`.
-    pub fn pin(&self, id: &str, state: &RepoState, scratch: &Path) -> Result<()> {
+    /// Changes for `set_refs` that keep commits and staged content safe from `git gc`.
+    pub fn pins(&self, id: &str, state: &RepoState, staged: bool, scratch: &Path) -> Result<String> {
         let mut tree = String::new();
-        // Git never stores the tree of an empty index, and there is nothing to keep.
-        if !state.index.is_empty() {
-            self.write_index(&state.index, scratch)?;
+        // Without staged changes, the current commit already covers every file.
+        if staged && !state.index.is_empty() {
+            std::fs::copy(self.dir().join("index"), scratch).context("cannot copy staged files")?;
             let mut c = self.command(&["write-tree"]);
             c.env("GIT_INDEX_FILE", scratch);
             tree = text(self.exec(c, None, &[0])?)?;
             let _ = std::fs::remove_file(scratch);
         }
-        let input: String = state
+        Ok(state
             .tips()
             .into_iter()
             .chain(Some(tree.trim()).filter(|t| !t.is_empty()))
             .enumerate()
             .map(|(n, sha)| format!("update {BACKUP_REFS}{id}/{n}\0{sha}\0\0"))
-            .collect();
-        self.run_in(&["update-ref", "-z", "--stdin"], &input).map(|_| ())
+            .collect())
     }
 
     pub fn unpin(&self, id: &str) -> Result<()> {

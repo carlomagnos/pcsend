@@ -93,6 +93,7 @@ impl Pc {
             .current_dir(cwd)
             .env("AGENTSEND_HOME", self.home())
             .env("AGENTSEND_NO_DISCOVERY", "1")
+            .env("AGENTSEND_TEST_COMPARE", "1")
             .env("GIT_CONFIG_GLOBAL", "NUL")
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .stdin(Stdio::null());
@@ -178,15 +179,16 @@ impl Pc {
     /// Everything Git knows, as comparable text.
     #[track_caller]
     pub fn snapshot(&self, project: &str) -> Vec<String> {
-        [
+        let ask = [
             &["for-each-ref", "--format=%(refname) %(objectname)", "refs/heads", "refs/tags", "refs/stash"][..],
             &["status", "--porcelain", "--branch", "-uall"],
             &["stash", "list", "--format=%H %gs"],
             &["ls-files", "-s"],
-        ]
-        .iter()
-        .map(|a| self.git(project, a))
-        .collect()
+        ];
+        std::thread::scope(|s| {
+            let all: Vec<_> = ask.iter().map(|a| s.spawn(|| self.git(project, a))).collect();
+            all.into_iter().map(|t| t.join().unwrap()).collect()
+        })
     }
 }
 
@@ -221,6 +223,39 @@ pub fn enter_code(pc: &Pc, pair_port: u16, code: &str) -> Ran {
 
 pub fn free_port() -> u16 {
     next_port()
+}
+
+/// Repeatable content that does not compress.
+pub fn noise(seed: u64, len: usize) -> Vec<u8> {
+    let mut x = seed + 1;
+    std::iter::repeat_with(|| {
+        x = x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+        (x >> 33).to_le_bytes()
+    })
+    .flat_map(|b| [b[0], b[1], b[2]])
+    .take(len)
+    .collect()
+}
+
+/// Every file with its content and time, except Git's and agentsend's own.
+pub fn files(root: &Path) -> std::collections::BTreeMap<String, (std::time::SystemTime, Vec<u8>)> {
+    fn add(root: &Path, dir: &Path, out: &mut std::collections::BTreeMap<String, (std::time::SystemTime, Vec<u8>)>) {
+        for e in std::fs::read_dir(dir).unwrap().flatten() {
+            let p = e.path();
+            if e.file_name() == ".git" || e.file_name() == ".agentsend" {
+                continue;
+            }
+            if p.is_dir() {
+                add(root, &p, out);
+            } else {
+                let name = p.strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/");
+                out.insert(name, (p.metadata().unwrap().modified().unwrap(), std::fs::read(&p).unwrap()));
+            }
+        }
+    }
+    let mut out = Default::default();
+    add(root, root, &mut out);
+    out
 }
 
 /// Two paired PCs, both receiving.
