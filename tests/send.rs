@@ -141,3 +141,90 @@ fn receiving_files_needs_no_project_folder() {
     a.write("app/a.txt", "1");
     assert_eq!(a.sync("app", &b, &[]).code(11)["error"], "setup");
 }
+
+#[test]
+fn same_thing_named_twice_is_stored_once() {
+    let (a, b) = two();
+    a.write("a.txt", "1");
+    a.write("copy/a.txt", "1");
+    a.write("dir/x", "1");
+    let v = send(&a, &["a.txt", "a.txt", "copy/a.txt", "dir", "dir", "laptop"]).ok();
+    assert_eq!(names(&b), ["a.txt", "dir"], "{v}");
+    let already: Vec<bool> = v["saved"].as_array().unwrap().iter().map(|s| s["already_there"].as_bool().unwrap()).collect();
+    assert_eq!(already, [false, true, true, false, true]);
+}
+
+#[test]
+fn stopping_in_the_last_step_keeps_what_arrived() {
+    let (a, b) = two();
+    let content = noise(5, 3_000_000);
+    a.write("dir/large.bin", &content);
+    // What is left if the PC loses power while a folder is being put together.
+    let left = inbox(&b).join(".agentsend/staging/tree/item-0011223344556677");
+    std::fs::create_dir_all(&left).unwrap();
+    std::fs::write(left.join("large.bin"), &content).unwrap();
+    let v = send(&a, &["dir", "laptop"]).ok();
+    assert!(v["bytes_sent"].as_u64().unwrap() < 5000, "{v}");
+    assert!(std::fs::read(inbox(&b).join("dir/large.bin")).unwrap() == content);
+    assert!(!inbox(&b).join(".agentsend/staging").exists());
+}
+
+#[test]
+fn explorer_menu_sends_files() {
+    let (a, b) = two();
+    let menu = a.dir.path().join("SendTo");
+    std::fs::create_dir_all(&menu).unwrap();
+    std::fs::write(menu.join("Mail.lnk"), "someone else's").unwrap();
+    std::fs::write(menu.join("old-pc (agentsend).lnk"), "no longer paired").unwrap();
+    let run = |args: &[&str]| {
+        let out = a.command(a.dir.path(), args).env("AGENTSEND_SENDTO", &menu).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    };
+    let list = || -> Vec<String> {
+        let mut l: Vec<_> = std::fs::read_dir(&menu).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        l.sort();
+        l
+    };
+    run(&["menu"]);
+    assert_eq!(list(), ["Mail.lnk", "laptop (agentsend).lnk"]);
+
+    // Explorer starts the shortcut's program with its arguments, then the files.
+    let link = menu.join("laptop (agentsend).lnk");
+    let script = "$l = (New-Object -ComObject WScript.Shell).CreateShortcut($env:LINK); $l.TargetPath; $l.Arguments";
+    let out = std::process::Command::new("powershell.exe").args(["-NoProfile", "-Command", script]).env("LINK", &link).output().unwrap();
+    let text = String::from_utf8(out.stdout).unwrap();
+    let (target, args) = text.trim().split_once("\r\n").unwrap();
+    assert_eq!(std::fs::canonicalize(target).unwrap(), std::fs::canonicalize(env!("CARGO_BIN_EXE_agentsend")).unwrap());
+    a.write("50% off & more.txt", "1");
+    a.write("other.txt", "2");
+    let files = [a.at("50% off & more.txt"), a.at("other.txt")];
+    let all: Vec<&str> = args.split(' ').chain(files.iter().map(|f| f.to_str().unwrap())).collect();
+    run(&all);
+    assert_eq!(names(&b), ["50% off & more.txt", "other.txt"]);
+
+    run(&["menu", "--remove"]);
+    assert_eq!(list(), ["Mail.lnk"]);
+}
+
+#[test]
+fn only_changed_pieces_of_large_files_are_sent() {
+    let (a, b) = two();
+    let mut content = noise(7, 20_000_000);
+    a.write("video.bin", &content);
+    a.write("dir/disk.img", &content);
+    send(&a, &["video.bin", "dir", "laptop"]).ok();
+    let first = content.clone();
+    for round in 2..4u8 {
+        // Added in the middle, so everything after it moves.
+        content.splice(9_000_000..9_000_000, [round; 1000]);
+        a.write("video.bin", &content);
+        a.write("dir/disk.img", &content);
+        for what in ["video.bin", "dir"] {
+            let v = send(&a, &[what, "laptop"]).ok();
+            assert!(v["bytes_sent"].as_u64().unwrap() < 500_000, "{v}");
+        }
+        assert!(std::fs::read(inbox(&b).join(format!("video ({round}).bin"))).unwrap() == content);
+        assert!(std::fs::read(inbox(&b).join(format!("dir ({round})/disk.img"))).unwrap() == content);
+    }
+    assert!(std::fs::read(inbox(&b).join("video.bin")).unwrap() == first);
+}

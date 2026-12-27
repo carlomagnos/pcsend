@@ -60,7 +60,8 @@ impl Staging {
         Ok(staging)
     }
 
-    fn tree(&self) -> PathBuf {
+    /// Files here are kept after an interruption, whatever their names are.
+    pub fn tree(&self) -> PathBuf {
         self.dir.join("tree")
     }
 
@@ -217,7 +218,7 @@ impl Facts<'_> {
     }
 }
 
-fn clear_readonly(path: &Path) {
+pub fn clear_readonly(path: &Path) {
     if let Ok(m) = std::fs::metadata(path) {
         let mut p = m.permissions();
         if p.readonly() {

@@ -466,7 +466,9 @@ pub fn dial(config: &Config, id: &Identity, peer: &Peer, address: Option<&str>) 
 }
 
 pub fn listen(port: u16) -> Result<std::net::TcpListener> {
-    std::net::TcpListener::bind(("0.0.0.0", port)).map_err(|e| Error::new(Kind::Setup, format!("cannot listen on port {port}: {e}")))
+    // Tests stay inside this PC, so no firewall has a reason to ask about them.
+    let on = if std::env::var_os("AGENTSEND_LOCAL_ONLY").is_some() { "127.0.0.1" } else { "0.0.0.0" };
+    std::net::TcpListener::bind((on, port)).map_err(|e| Error::new(Kind::Setup, format!("cannot listen on port {port}: {e}")))
 }
 
 #[cfg(test)]

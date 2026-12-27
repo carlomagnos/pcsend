@@ -94,6 +94,7 @@ agentsend send <photo> <B>
 
 - [ ] Both are in `Downloads\agentsend` on B.
 - [ ] The second command says B already has it.
+- [ ] After `agentsend menu`, right-clicking a file and choosing **Send to** shows B, and the file arrives. `agentsend menu --remove` takes it out again.
 
 ## 6. Speed
 

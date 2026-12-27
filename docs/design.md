@@ -4,7 +4,7 @@ agentsend sends files to another PC you own, and syncs folders and Git repos wit
 
 ## Scope
 
-In v1: `send`, `devices`, `pair`, `receive`, `sync`, `sync --overwrite`, `--dry-run`, `handoff`, `restore`, and JSON output, on 64-bit Windows.
+In v1: `send`, `devices`, `menu`, `pair`, `receive`, `sync`, `sync --overwrite`, `--dry-run`, `handoff`, `restore`, and JSON output, on 64-bit Windows.
 
 Not in v1: two-way sync in one command, submodules, linked worktrees on the receiving PC, shallow or partial clones, empty folders, macOS and Linux.
 
@@ -23,7 +23,7 @@ TCP with TLS 1.3 was chosen over QUIC because it uses less CPU on a fast LAN.
 `send` needs no project and no Git. Each file or folder is one item:
 
 1. The sender lists and hashes it. Git folders and links are left out, and so are secrets inside folders.
-2. If the inbox has an identical item, under any number, nothing is sent. Files with the right content in an older version are copied instead of sent.
+2. If the inbox has an identical item, under any number, nothing is sent. Files with the right content in an older version are copied instead of sent. For a changed large file, only the changed pieces travel.
 3. Everything arrives in a hidden folder inside the inbox and is verified there. The finished item is then moved into the inbox at once, so nothing half-finished is ever visible.
 4. A taken name gets the next free number. The move fails if the name exists, so nothing can be replaced.
 
@@ -137,6 +137,7 @@ A failure prints its seed and every step, and can be repeated with `AGENTSEND_TE
 | `scan.rs`, `paths.rs` | Listing, ignore and secret rules, safe paths |
 | `git.rs` | Every call to Git |
 | `send.rs` | Sending, and the inbox |
+| `menu.rs` | The Send to menu in Explorer |
 | `watch.rs` | Waits for changes, for `--watch` |
 | `delta.rs` | Finds the changed pieces of large files |
 | `quick.rs` | Notices changes without starting Git |

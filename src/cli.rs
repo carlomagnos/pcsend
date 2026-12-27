@@ -6,7 +6,7 @@ use crate::error::{EXIT_NEEDS_ATTENTION, Error, Kind, Result, err};
 use crate::folder::Folder;
 use crate::proto::{AtRisk, Conflict, Report};
 use crate::watch::{self, Watcher};
-use crate::{apply, handoff, net, pair, send, service};
+use crate::{apply, handoff, menu, net, pair, send, service};
 use clap::{Args, Parser, Subcommand};
 use serde_json::{Value, json};
 use std::io::Write;
@@ -40,6 +40,8 @@ enum Cmd {
     Sync(SyncArgs),
     /// List paired PCs and whether they are online
     Devices,
+    /// Add paired PCs to the Send to menu in Explorer
+    Menu(MenuArgs),
     /// Pair two PCs once: run without a code on one, then with its code on the other
     Pair(PairArgs),
     /// Receive files and syncs in the background
@@ -54,14 +56,27 @@ enum Cmd {
 #[command(override_usage = "agentsend send [OPTIONS] <FILES>... <DEVICE>")]
 struct SendArgs {
     /// Files or folders, then the name of the paired PC
-    #[arg(required = true, num_args = 2.., value_names = ["FILES", "DEVICE"])]
+    #[arg(required = true, num_args = 1.., value_names = ["FILES", "DEVICE"])]
     what: Vec<PathBuf>,
+    /// Name of the paired PC, instead of putting it last
+    #[arg(long, value_name = "DEVICE")]
+    to: Option<String>,
+    /// Keep the window open long enough to read it. Used by the Send to menu
+    #[arg(long, hide = true, conflicts_with = "json")]
+    window: bool,
     /// Also send files inside folders that look like secrets, such as .env
     #[arg(long)]
     include_secrets: bool,
     /// Address of the other PC, if it is not found automatically
     #[arg(long, value_name = "IP")]
     address: Option<String>,
+}
+
+#[derive(Args)]
+struct MenuArgs {
+    /// Remove them again
+    #[arg(long)]
+    remove: bool,
 }
 
 #[derive(Args)]
@@ -201,8 +216,10 @@ pub fn main() -> i32 {
             return e.exit_code();
         }
     };
+    let window = matches!(&cli.command, Cmd::Send(a) if a.window);
     let result = Config::open().and_then(|c| match cli.command {
         Cmd::Send(a) => run_send(&c, a, cli.json),
+        Cmd::Menu(a) => run_menu(&c, a),
         Cmd::Devices => list_devices(&c),
         Cmd::Pair(a) => run_pair(&c, a, cli.json),
         Cmd::Receive(a) => run_receive(&c, a),
@@ -211,7 +228,15 @@ pub fn main() -> i32 {
         Cmd::Handoff(a) => run_handoff(&c, a),
         Cmd::Restore(a) => run_restore(&c, a),
     });
-    finish(cli.json, result)
+    let failed = result.is_err();
+    let code = finish(cli.json, result);
+    if window && failed {
+        eprintln!("Press Enter to close.");
+        let _ = std::io::stdin().read_line(&mut String::new());
+    } else if window {
+        std::thread::sleep(Duration::from_secs(3));
+    }
+    code
 }
 
 fn finish(json: bool, result: Result<Output>) -> i32 {
@@ -259,6 +284,19 @@ fn list_devices(config: &Config) -> Result<Output> {
     output(json!({"devices": list}), text)
 }
 
+fn run_menu(config: &Config, a: MenuArgs) -> Result<Output> {
+    if a.remove {
+        let folder = menu::remove()?;
+        return output(json!({"devices": [], "folder": folder}), "Removed from the Send to menu");
+    }
+    let (names, folder) = menu::add(config)?;
+    let text = format!(
+        "Added {} to the Send to menu. Right-click files in Explorer to use it.\nRun this again after pairing another PC.",
+        names.join(", ")
+    );
+    output(json!({"devices": names, "folder": folder}), text)
+}
+
 fn size(bytes: u64) -> String {
     match bytes {
         0..1_000_000 => format!("{:.0} KB", (bytes as f64 / 1e3).ceil()),
@@ -296,7 +334,8 @@ impl Progress {
 fn run_send(config: &Config, mut a: SendArgs, json: bool) -> Result<Output> {
     use std::io::IsTerminal;
     let started = Instant::now();
-    let device = a.what.pop().unwrap_or_default().to_string_lossy().into_owned();
+    let last = |a: &mut SendArgs| a.what.pop().unwrap_or_default().to_string_lossy().into_owned();
+    let device = a.to.take().unwrap_or_else(|| last(&mut a));
     if a.what.is_empty() {
         return err(Kind::Usage, "say what to send and where, for example: agentsend send photo.jpg laptop");
     }

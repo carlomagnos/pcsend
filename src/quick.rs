@@ -314,16 +314,17 @@ fn update(folder: &Folder, git: &Git, view: &View, items: &Listing, hashes: &mut
         }
     }
     // Everything else in the index is unusual, such as `git add -N`.
-    let unusual = |p: &String| changed.contains(paths::key(p).as_str());
-    if look.unwatched.iter().any(unusual) || look.tracked.iter().filter(|(p, _)| unusual(p)).count() != tracked.len() {
+    let affected = |p: &String| changed.contains(paths::key(p).as_str());
+    if look.unwatched.iter().any(affected) || look.tracked.iter().filter(|(p, _)| affected(p)).count() != tracked.len() {
         return None;
     }
-    let mut codes: HashMap<String, (String, u8)> = look
-        .changes
-        .iter()
-        .filter(|(_, p)| changed.contains(paths::key(p).as_str()))
-        .map(|(code, p)| (paths::key(p), (p.clone(), code.as_bytes()[0])))
-        .collect();
+    let mut codes: HashMap<String, (String, u8)> = HashMap::new();
+    for (code, p) in look.changes.iter().filter(|(_, p)| affected(p)) {
+        // A path has two entries if it was staged for deletion and exists again.
+        if codes.insert(paths::key(p), (p.clone(), code.as_bytes()[0])).is_some() {
+            return None;
+        }
+    }
     let mut ask: HashSet<&str> = HashSet::new();
     let mut results = vec![];
     if !tracked.is_empty() && has_filters(folder, git, view, items) {

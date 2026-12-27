@@ -11,6 +11,7 @@ mod folder;
 mod git;
 mod gitfiles;
 mod handoff;
+mod menu;
 mod net;
 mod pair;
 mod paths;

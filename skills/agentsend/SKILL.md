@@ -9,7 +9,7 @@ Always add `--json`, and run `sync` and `handoff` inside the project folder. The
 | Task | Command |
 |---|---|
 | Find the PC's name, and whether it is online | `agentsend devices --json` |
-| Send files or folders to its inbox | `agentsend send <files> <device> --json` |
+| Send files or folders to its inbox | `agentsend send <files> --to <device> --json` |
 | Update the project there | `agentsend sync <device> --json` |
 | Continue the work on another PC | `agentsend handoff <device> --note "<next steps>" --json` |
 | Preview | add `--dry-run` |

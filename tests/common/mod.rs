@@ -28,8 +28,7 @@ fn block() -> u16 {
 fn next_port() -> u16 {
     loop {
         let p = block() + PORT.fetch_add(1, Ordering::SeqCst) % 100;
-        // The receiver listens on every address, so this has to as well.
-        if TcpListener::bind(("0.0.0.0", p)).is_ok() && p != block() {
+        if TcpListener::bind(("127.0.0.1", p)).is_ok() && p != block() {
             return p;
         }
     }
@@ -106,6 +105,7 @@ impl Pc {
             .current_dir(cwd)
             .env("AGENTSEND_HOME", self.home())
             .env("AGENTSEND_NO_DISCOVERY", "1")
+            .env("AGENTSEND_LOCAL_ONLY", "1")
             .env("AGENTSEND_TEST_COMPARE", "1")
             .env("GIT_CONFIG_GLOBAL", "NUL")
             .env("GIT_CONFIG_NOSYSTEM", "1")

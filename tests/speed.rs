@@ -147,6 +147,8 @@ fn every_kind_of_change_is_noticed() {
             }),
         ),
         ("staged delete", Box::new(|| git(&["rm", "-q", "bulk/7"]))),
+        ("same name again, not staged", Box::new(|| set("bulk/7", "again"))),
+        ("and gone again", Box::new(|| std::fs::remove_file(a.at("app/bulk/7")).unwrap())),
         ("hard reset", Box::new(|| git(&["reset", "-q", "--hard", "HEAD~1"]))),
     ];
     for (what, change) in steps {

@@ -861,56 +861,32 @@ impl<'a> Receiver<'a> {
         }
     }
 
-    fn read_large(&self, conn: &mut Conn, hash: Hash, pieces: &[Piece]) -> Result<()> {
+    /// Passes on what a file consists of, in order: new data, and pieces of the old version.
+    fn read_pieces(
+        &self,
+        conn: &mut Conn,
+        pieces: &[Piece],
+        old: Option<(&[delta::Cut], &std::fs::File)>,
+        mut left: u64,
+        out: mpsc::SyncSender<Vec<u8>>,
+    ) -> Result<()> {
         let wrong = || Error::new(Kind::Rejected, "unexpected data");
-        let store = "cannot store a file there";
-        let have = self.partial.get(&hash).copied().unwrap_or(0);
-        let f = self.need.get(&hash).ok_or_else(|| Error::new(Kind::Rejected, "a file was sent that was not requested"))?;
-        let mut left = f.size - have;
-        let temp = self.staging.partial(&hash);
-        let mut hasher = blake3::Hasher::new();
-        if have > 0 {
-            hasher.update_mmap_rayon(&temp).context("cannot read a file there")?;
-        }
-        let file = std::fs::File::options().write(true).create(true).truncate(have == 0).open(&temp);
-        let mut file = file.context(store)?;
-        file.seek(SeekFrom::Start(have)).context(store)?;
-        let mut add = |d: &[u8]| -> Result<()> {
+        let mut add = |d: Vec<u8>| -> Result<()> {
             left = left.checked_sub(d.len() as u64).ok_or_else(wrong)?;
-            let (_, saved) = rayon::join(
-                || {
-                    // Smaller pieces are not worth sharing between cores.
-                    if d.len() > 256 << 10 {
-                        hasher.update_rayon(d)
-                    } else {
-                        hasher.update(d)
-                    };
-                },
-                || file.write_all(d),
-            );
-            saved.context(store)
+            out.send(d).map_err(|_| Error::new(Kind::Internal, "cannot store a file there"))
         };
-        let old = self.old.get(&hash);
-        let old_file = old.map(|(p, _)| std::fs::File::open(p)).transpose().context("cannot read a file there")?;
-        let (mut buf, mut next) = (vec![], vec![]);
         for piece in pieces {
             match piece {
                 Piece::Old(first, count) => {
-                    let (Some((_, cuts)), Some(from)) = (old, &old_file) else { return Err(wrong()) };
+                    let (cuts, from) = old.ok_or_else(wrong)?;
                     let range = *first as usize..(*first as usize).saturating_add(*count as usize);
                     let cuts = cuts.get(range).filter(|c| !c.is_empty()).ok_or_else(wrong)?;
                     let (mut at, end) = (cuts[0].start, cuts[cuts.len() - 1].start + cuts[cuts.len() - 1].len);
-                    let size = |at: u64| (end - at).min(8 << 20) as usize;
-                    buf.resize(size(at), 0);
-                    delta::read_at(from, at, &mut buf).context("cannot read a file there")?;
                     while at < end {
+                        let mut buf = vec![0; (end - at).min(4 << 20) as usize];
+                        delta::read_at(from, at, &mut buf).context("cannot read a file there")?;
                         at += buf.len() as u64;
-                        // Reads the next block while this one is stored.
-                        next.resize(size(at), 0);
-                        let (stored, read) = rayon::join(|| add(&buf), || delta::read_at(from, at, &mut next));
-                        stored?;
-                        read.context("cannot read a file there")?;
-                        std::mem::swap(&mut buf, &mut next);
+                        add(buf)?;
                     }
                 }
                 Piece::New(len) => {
@@ -919,7 +895,7 @@ impl<'a> Receiver<'a> {
                         match conn.frame_in()? {
                             Frame::Data(d) if !d.is_empty() && d.len() as u64 <= new => {
                                 new -= d.len() as u64;
-                                add(&d)?;
+                                add(d)?;
                             }
                             Frame::Message(m) => match decode(&m)? {
                                 Transfer::Cancel(e) => return Err(e),
@@ -931,9 +907,45 @@ impl<'a> Receiver<'a> {
                 }
             }
         }
-        if left > 0 {
-            return Err(wrong());
+        if left > 0 { Err(wrong()) } else { Ok(()) }
+    }
+
+    fn read_large(&self, conn: &mut Conn, hash: Hash, pieces: &[Piece]) -> Result<()> {
+        let store = "cannot store a file there";
+        let have = self.partial.get(&hash).copied().unwrap_or(0);
+        let f = self.need.get(&hash).ok_or_else(|| Error::new(Kind::Rejected, "a file was sent that was not requested"))?;
+        let temp = self.staging.partial(&hash);
+        let mut hasher = blake3::Hasher::new();
+        if have > 0 {
+            hasher.update_mmap_rayon(&temp).context("cannot read a file there")?;
         }
+        let file = std::fs::File::options().write(true).create(true).truncate(have == 0).open(&temp);
+        let mut file = file.context(store)?;
+        file.seek(SeekFrom::Start(have)).context(store)?;
+        let old = self.old.get(&hash);
+        let old_file = old.map(|(p, _)| std::fs::File::open(p)).transpose().context("cannot read a file there")?;
+        // Stores one block while the next one arrives.
+        std::thread::scope(|scope| {
+            let (tx, blocks) = mpsc::sync_channel::<Vec<u8>>(8);
+            let (file, hasher) = (&mut file, &mut hasher);
+            let writer = scope.spawn(move || {
+                blocks.into_iter().try_for_each(|d| {
+                    let hash = || {
+                        // Smaller pieces are not worth sharing between cores.
+                        if d.len() > 256 << 10 {
+                            hasher.update_rayon(&d)
+                        } else {
+                            hasher.update(&d)
+                        };
+                    };
+                    rayon::join(hash, || file.write_all(&d)).1
+                })
+            });
+            let read = self.read_pieces(conn, pieces, old.map(|(_, c)| &c[..]).zip(old_file.as_ref()), f.size - have, tx);
+            // A full disk ends both, and is the reason that matters.
+            writer.join().expect("no panic").context(store)?;
+            read
+        })?;
         scan::set_file_time(&file, f.mtime);
         drop(file);
         if hasher.finalize().as_bytes() != &hash {

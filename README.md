@@ -54,6 +54,8 @@ agentsend send report.pdf D:\videos laptop    # several files and folders
 agentsend devices                             # paired PCs, and which are online
 ```
 
+To send from Explorer instead, run `agentsend menu` once. Your paired PCs then appear when you right-click files and choose **Send to**. On Windows 11, that is under **Show more options**. `agentsend menu --remove` takes them out again.
+
 Files arrive in `Downloads\agentsend`. To use another folder, run `agentsend receive --inbox <folder>` on the PC that receives.
 
 If a name is taken, the new file becomes `photo (2).jpg`. A file that is already there is not sent again. Inside folders, files that look like secrets, such as `.env`, are left out unless you add `--include-secrets`.

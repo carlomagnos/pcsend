@@ -61,14 +61,33 @@ pub fn set_file_time(file: &std::fs::File, (secs, nanos): (i64, u32)) -> bool {
 }
 
 pub fn hash_file(path: &Path) -> std::io::Result<Hash> {
+    hash_open(&std::fs::File::open(path)?, path)
+}
+
+/// Opening is the slow part of reading a small file, so it happens once.
+fn hash_open(mut file: &std::fs::File, path: &Path) -> std::io::Result<Hash> {
     let mut h = blake3::Hasher::new();
-    if std::fs::metadata(path)?.len() > SMALL {
+    let size = file.metadata()?.len();
+    if size > SMALL {
         // Uses every core.
         h.update_mmap_rayon(path)?;
     } else {
-        h.update(&std::fs::read(path)?);
+        let mut data = Vec::with_capacity(size as usize + 1);
+        std::io::Read::read_to_end(&mut file, &mut data)?;
+        h.update(&data);
     }
     Ok(*h.finalize().as_bytes())
+}
+
+type Contents = (u64, (i64, u32), Hash);
+
+/// Size, time and hash. `None` if the file changed meanwhile.
+pub fn read_file(path: &Path) -> std::io::Result<Option<Contents>> {
+    let file = std::fs::File::open(path)?;
+    let look = || Ok::<_, std::io::Error>(Item::new(&file.metadata()?)?.stamp());
+    let before = look()?;
+    let hash = hash_open(&file, path)?;
+    Ok((look()? == before).then_some((before.0, before.1, hash)))
 }
 
 pub fn hex(h: &Hash) -> String {

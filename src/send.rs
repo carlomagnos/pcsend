@@ -2,15 +2,17 @@
 //!
 //! Nothing in the inbox is ever replaced: a name that is taken gets a number.
 
-use crate::apply::{Staging, move_new};
+use crate::apply::{Staging, move_new, placed_by_move};
 use crate::client;
 use crate::config::{Config, Peer};
+use crate::delta::{self, Sketch};
 use crate::error::{Context, Error, Kind, Result, err};
 use crate::folder::Folder;
 use crate::net::{self, Conn};
 use crate::paths;
+use crate::plan::Op;
 use crate::proto::{Reply, Request, Transfer, VERSION};
-use crate::scan::{self, FileEntry, Hash, SMALL, hash_file, stamp};
+use crate::scan::{self, FileEntry, Hash, SMALL, hash_file};
 use crate::server::{Receiver, free_space};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -40,6 +42,8 @@ pub struct SendPlan {
     pub need: Vec<Hash>,
     /// Large files that arrived in part, and how many bytes they have.
     pub partial: Vec<(Hash, u64)>,
+    /// Older versions of large files, so only changed pieces have to be sent.
+    pub sketches: Vec<(Hash, Sketch)>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -82,14 +86,10 @@ fn collect(path: &Path, secrets: bool, skipped: &mut Vec<(String, String)>) -> R
         found.push((name.clone(), full));
     }
     let read = |(rel, source): &(String, PathBuf)| -> Result<FileEntry> {
-        let failed = |e: std::io::Error| Error::new(Kind::Source, format!("cannot read {}: {e}", source.display()));
-        // Follows a link that was named directly, such as a shortcut to a drive.
-        let real = std::fs::canonicalize(source).map_err(failed)?;
-        let (size, mtime) = stamp(&real).map_err(failed)?;
-        let hash = hash_file(&real).map_err(failed)?;
-        if stamp(&real).map_err(failed)? != (size, mtime) {
+        let read = scan::read_file(source).map_err(|e| Error::new(Kind::Source, format!("cannot read {}: {e}", source.display())))?;
+        let Some((size, mtime, hash)) = read else {
             return err(Kind::Interrupted, format!("{} is still being written", source.display()));
-        }
+        };
         Ok(FileEntry { path: rel.clone(), size, mtime, hash, tracked: false, clean: false, unresolved: false })
     };
     let files: Vec<FileEntry> = found.par_iter().map(read).collect::<Result<_>>()?;
@@ -183,7 +183,7 @@ pub fn send(
         _ => return err(Kind::Rejected, "unexpected answer"),
     };
     let by_hash = sources.iter().map(|(h, f)| (*h, f)).collect();
-    let sent = client::send_files(&mut conn, Path::new(""), &by_hash, &plan.need, &plan.partial, &[], progress)
+    let sent = client::send_files(&mut conn, Path::new(""), &by_hash, &plan.need, &plan.partial, &plan.sketches, progress)
         .and_then(|_| conn.send(&Transfer::Commit));
     if let Err(e) = sent {
         return Err(client::their_reason(&mut conn, e, there));
@@ -217,11 +217,21 @@ fn check(items: &[Item]) -> Result<()> {
 
 /// `photo.jpg` becomes `photo (2).jpg`.
 fn numbered(name: &str, folder: bool, n: usize) -> String {
-    match name.rsplit_once('.').filter(|(stem, _)| !folder && !stem.is_empty()) {
-        _ if n < 2 => name.into(),
-        Some((stem, ext)) => format!("{stem} ({n}).{ext}"),
-        None => format!("{name} ({n})"),
+    if n < 2 {
+        return name.into();
     }
+    let (stem, end) = match name.rfind('.').filter(|&i| !folder && i > 0) {
+        Some(i) => (&name[..i], format!(" ({n}){}", &name[i..])),
+        None => (name, format!(" ({n})")),
+    };
+    // Windows allows 255 characters.
+    let mut room = 255usize.saturating_sub(end.encode_utf16().count());
+    let fits = |c: &char| {
+        let ok = c.len_utf16() <= room;
+        room = if ok { room - c.len_utf16() } else { 0 };
+        ok
+    };
+    stem.chars().take_while(fits).collect::<String>() + &end
 }
 
 /// Sizes of every file in a folder. `None` if it holds links or cannot be read.
@@ -250,12 +260,19 @@ fn sizes(dir: &Path) -> Option<BTreeMap<String, u64>> {
 /// What an earlier transfer already put in the inbox.
 enum Found {
     Same(PathBuf),
+    Parts(Parts),
+}
+
+#[derive(Default)]
+struct Parts {
     /// Files with the right content, which do not have to be sent again.
-    Parts(HashMap<Hash, PathBuf>),
+    same: HashMap<Hash, PathBuf>,
+    /// The latest version there of each large file that changed, and its size.
+    older: HashMap<Hash, (PathBuf, u64)>,
 }
 
 fn look_for(inbox: &Path, item: &Item) -> Found {
-    let mut parts = HashMap::new();
+    let mut parts = Parts::default();
     for n in 1.. {
         let at = inbox.join(numbered(&item.name, item.folder, n));
         let Ok(meta) = std::fs::symlink_metadata(&at) else { break };
@@ -282,9 +299,35 @@ fn look_for(inbox: &Path, item: &Item) -> Found {
         if all {
             return Found::Same(at);
         }
-        parts.extend(same);
+        for f in item.files.iter().filter(|f| f.size > SMALL && !same.contains_key(&f.hash)) {
+            if let Some(size) = there.get(&f.path).filter(|s| **s > SMALL) {
+                parts.older.insert(f.hash, (place(f), *size));
+            }
+        }
+        parts.same.extend(same);
     }
     Found::Parts(parts)
+}
+
+fn same(a: &Item, b: &Item) -> bool {
+    let files = |i: &Item| -> BTreeMap<String, Hash> { i.files.iter().map(|f| (f.path.clone(), f.hash)).collect() };
+    let empty = |i: &Item| -> HashSet<String> { i.empty.iter().cloned().collect() };
+    paths::key(&a.name) == paths::key(&b.name)
+        && a.folder == b.folder
+        && a.files.len() == b.files.len()
+        && files(a) == files(b)
+        && empty(a) == empty(b)
+}
+
+/// Disk space for new items. What already arrived does not need space again.
+fn space_needed<'a>(items: impl Iterator<Item = &'a Item>, has: impl Fn(&Hash) -> bool, partial: &HashMap<Hash, u64>) -> u64 {
+    let mut seen = HashSet::new();
+    let need = |f: &FileEntry| match seen.insert(f.hash) {
+        true if has(&f.hash) => 0,
+        true => f.size.saturating_sub(partial.get(&f.hash).copied().unwrap_or(0)),
+        false => f.size,
+    };
+    items.flat_map(|i| &i.files).map(need).fold(0, u64::saturating_add)
 }
 
 pub fn receive(conn: &mut Conn, config: &Config, peer: &Peer, req: SendRequest) -> Result<()> {
@@ -309,88 +352,117 @@ pub fn receive(conn: &mut Conn, config: &Config, peer: &Peer, req: SendRequest) 
     hide(&folder.data());
 
     let found: Vec<Found> = req.items.iter().map(|i| look_for(&inbox, i)).collect();
-    let new: Vec<(&Item, &HashMap<Hash, PathBuf>)> =
-        req.items.iter().zip(&found).filter_map(|(i, f)| if let Found::Parts(p) = f { Some((i, p)) } else { None }).collect();
-    let staging = Staging::open(&folder)?;
-    let mut wanted: HashMap<Hash, &FileEntry> = HashMap::new();
-    for f in new.iter().flat_map(|(i, _)| &i.files) {
-        wanted.insert(f.hash, f);
+    // The same thing can be named twice in one command.
+    let first: Vec<usize> = (0..req.items.len()).map(|i| (0..i).find(|&j| same(&req.items[j], &req.items[i])).unwrap_or(i)).collect();
+    let new: Vec<(&Item, &Parts)> = (0..req.items.len())
+        .filter(|&i| first[i] == i)
+        .filter_map(|i| if let Found::Parts(p) = &found[i] { Some((&req.items[i], p)) } else { None })
+        .collect();
+    let mut staging = Staging::open(&folder)?;
+    // Each item is put together in its own place, and most files go straight there.
+    let places: Vec<String> = new.iter().map(|_| format!("item-{}", crate::config::random_hex(8))).collect();
+    let mut all = vec![];
+    for ((item, _), place) in new.iter().zip(&places) {
+        let at = |f: &FileEntry| if item.folder { format!("{place}/{}", f.path) } else { place.clone() };
+        all.extend(item.files.iter().map(|f| Op::Add(FileEntry { path: at(f), ..f.clone() })));
     }
-    for (hash, from) in new.iter().flat_map(|(_, p)| p.iter()) {
-        if !staging.has(hash) {
-            staging.copy_from(from, hash)?;
-        }
-    }
-    let need: HashMap<Hash, &FileEntry> = wanted.into_iter().filter(|(h, _)| !staging.has(h)).collect();
-    let partial = staging.partials(need.values().copied());
-    let space: u64 = new.iter().flat_map(|(i, _)| &i.files).map(|f| f.size).sum();
-    if free_space(&inbox).is_some_and(|free| free < space + (64 << 20)) {
+    let wanted = placed_by_move(&all);
+    let space = space_needed(new.iter().map(|(i, _)| *i), |h| staging.has(h), &staging.partials(wanted.values().copied()));
+    if free_space(&inbox).is_some_and(|free| free < space.saturating_add(64 << 20)) {
         return err(Kind::DiskFull, format!("not enough disk space there: {} MB needed", (space >> 20) + 64));
     }
+    staging.lay_out(&all)?;
+    let here: HashMap<Hash, &PathBuf> = new.iter().flat_map(|(_, p)| &p.same).map(|(h, p)| (*h, p)).collect();
+    let missing = || wanted.iter().filter(|(h, _)| !staging.has(h));
+    let need: HashMap<Hash, &FileEntry> = missing().filter(|(h, _)| !here.contains_key(*h)).map(|(h, f)| (*h, *f)).collect();
+    let copies: Vec<(&PathBuf, &FileEntry)> = missing().filter_map(|(h, f)| Some((*here.get(h)?, *f))).collect();
+
+    let partial = staging.partials(need.values().copied());
     // Small ones first, as the sender does, so progress is steady.
     let mut order: Vec<Hash> = need.keys().copied().collect();
     order.sort_by_key(|h| (need[h].size > SMALL, need[h].size, *h));
-    conn.send(&Reply::SendPlan(SendPlan { need: order, partial: partial.iter().map(|(h, n)| (*h, *n)).collect() }))?;
-    Receiver::plain(&staging, &need, &partial, &HashMap::new()).run(conn)?;
-
-    let mut uses: HashMap<Hash, usize> = HashMap::new();
-    for f in new.iter().flat_map(|(i, _)| &i.files) {
-        *uses.entry(f.hash).or_default() += 1;
+    let mut older: HashMap<Hash, (PathBuf, u64)> = new.iter().flat_map(|(_, p)| p.older.clone()).collect();
+    older.retain(|h, _| need.contains_key(h));
+    let mut sketches = vec![];
+    let mut old = HashMap::new();
+    for (hash, (path, size)) in older {
+        // Without a sketch the whole file is sent.
+        if let Ok((sketch, cuts)) = delta::sketch(&path, size) {
+            sketches.push((hash, sketch));
+            old.insert(hash, (path, cuts));
+        }
     }
-    let mut saved = vec![];
-    for (item, found) in req.items.iter().zip(&found) {
-        let (path, already) = match found {
-            Found::Same(at) => (at.clone(), true),
-            Found::Parts(_) => (place(&inbox, &staging, item, &mut uses)?, false),
+    let have = partial.iter().map(|(h, n)| (*h, *n)).collect();
+    conn.send(&Reply::SendPlan(SendPlan { need: order, partial: have, sketches }))?;
+    let receiver = Receiver::plain(&staging, &need, &partial, &old);
+    let copy = || copies.par_iter().try_for_each(|(from, f)| copy_checked(from, &staging.path(&f.hash), f));
+    let (received, copied) = std::thread::scope(|s| {
+        let copying = s.spawn(copy);
+        (receiver.run(conn), copying.join().expect("no panic"))
+    });
+    received.and(copied)?;
+    // Files with the same content as another one.
+    all.par_iter().filter_map(Op::incoming).try_for_each(|f| {
+        let (from, to) = (staging.path(&f.hash), staging.tree().join(&f.path));
+        if from == to {
+            return Ok(());
+        }
+        std::fs::create_dir_all(to.parent().expect("inside the staging folder")).context(FAILED)?;
+        copy_checked(&from, &to, f)
+    })?;
+
+    let mut ready = places.iter();
+    let mut saved: Vec<Saved> = vec![];
+    for (i, item) in req.items.iter().enumerate() {
+        let (path, already) = match &found[i] {
+            _ if first[i] != i => (saved[first[i]].path.clone(), true),
+            Found::Same(at) => (at.display().to_string(), true),
+            Found::Parts(_) => {
+                let from = staging.tree().join(ready.next().expect("one for each new item"));
+                (put(&inbox, &from, item)?.display().to_string(), false)
+            }
         };
-        saved.push(Saved { name: item.name.clone(), path: path.display().to_string(), already });
+        saved.push(Saved { name: item.name.clone(), path, already });
     }
     staging.clear();
     crate::service::log(config, &format!("{} sent {} item(s)", peer.name, saved.len()));
     conn.send(&Reply::Saved(saved))
 }
 
-/// Builds an item in the staging folder, then moves it into the inbox at once.
-fn place(inbox: &Path, staging: &Staging, item: &Item, uses: &mut HashMap<Hash, usize>) -> Result<PathBuf> {
-    const FAILED: &str = "cannot store a file there";
-    let ready = staging.dir.join(format!("item-{}", crate::config::random_hex(8)));
-    let at = |rel: &str| if item.folder { ready.join(rel) } else { ready.clone() };
+const FAILED: &str = "cannot store a file there";
+
+/// Copies a file that is on this PC already, and makes sure it is the right one.
+fn copy_checked(from: &Path, to: &Path, f: &FileEntry) -> Result<()> {
+    let hash = if f.size > SMALL {
+        std::fs::copy(from, to).context(FAILED)?;
+        crate::apply::clear_readonly(to);
+        scan::set_time(to, f.mtime);
+        hash_file(to).context(FAILED)?
+    } else {
+        let data = std::fs::read(from).context("cannot read a file there")?;
+        let mut file = std::fs::File::create(to).context(FAILED)?;
+        std::io::Write::write_all(&mut file, &data).context(FAILED)?;
+        scan::set_file_time(&file, f.mtime);
+        *blake3::hash(&data).as_bytes()
+    };
+    if hash != f.hash {
+        return err(Kind::Interrupted, "a file in the inbox changed meanwhile");
+    }
+    Ok(())
+}
+
+/// Moves a finished item into the inbox at once, under the first free name.
+fn put(inbox: &Path, ready: &Path, item: &Item) -> Result<PathBuf> {
     if item.folder {
-        std::fs::create_dir_all(&ready).context(FAILED)?;
-        let folders: HashSet<&str> = item
-            .files
-            .iter()
-            .filter_map(|f| f.path.rsplit_once('/'))
-            .map(|(d, _)| d)
-            .chain(item.empty.iter().map(String::as_str))
-            .collect();
-        folders.into_iter().try_for_each(|d| std::fs::create_dir_all(ready.join(d))).context(FAILED)?;
-    }
-    let mut jobs = vec![];
-    for f in &item.files {
-        let left = uses.get_mut(&f.hash).ok_or_else(|| Error::new(Kind::Internal, "a file is missing"))?;
-        *left -= 1;
-        jobs.push((f, *left == 0));
-    }
-    // Copies come first, because moving takes the source away.
-    for last in [false, true] {
-        jobs.par_iter().filter(|(_, l)| *l == last).try_for_each(|(f, last)| -> Result<()> {
-            let (from, to) = (staging.path(&f.hash), at(&f.path));
-            if *last {
-                move_new(&from, &to).context(FAILED)?;
-            } else {
-                std::fs::copy(&from, &to).context(FAILED)?;
-            }
-            scan::set_time(&to, f.mtime);
-            Ok(())
-        })?;
+        std::fs::create_dir_all(ready).context(FAILED)?;
+        item.empty.iter().try_for_each(|d| std::fs::create_dir_all(ready.join(d))).context(FAILED)?;
     }
     for n in 1.. {
         let to = inbox.join(numbered(&item.name, item.folder, n));
         if std::fs::symlink_metadata(&to).is_ok() {
             continue;
         }
-        match move_new(&ready, &to) {
+        match move_new(ready, &to) {
             Ok(()) => return Ok(to),
             // Something took the name just now.
             Err(_) if std::fs::symlink_metadata(&to).is_ok() => continue,
@@ -419,6 +491,27 @@ mod tests {
         assert_eq!(numbered("my.app", true, 3), "my.app (3)");
         assert_eq!(numbered(".gitignore", false, 2), ".gitignore (2)");
         assert_eq!(numbered("Makefile", false, 2), "Makefile (2)");
+        let long = numbered(&format!("{}.txt", "é".repeat(251)), false, 2);
+        assert!(long.ends_with("é (2).txt") && long.chars().count() == 255);
+    }
+
+    #[test]
+    fn space_that_is_already_used_is_not_needed_again() {
+        let f = |n: u8, size| FileEntry {
+            path: n.to_string(),
+            size,
+            mtime: (0, 0),
+            hash: [n; 32],
+            tracked: false,
+            clean: false,
+            unresolved: false,
+        };
+        let item = Item { name: "a".into(), folder: true, files: vec![f(1, 100), f(2, 50), f(2, 50), f(3, 1000)], empty: vec![] };
+        let need =
+            |has: u8, partial: &[(Hash, u64)]| space_needed([&item].into_iter(), |h| h[0] == has, &partial.iter().copied().collect());
+        assert_eq!(need(0, &[]), 1200);
+        assert_eq!(need(0, &[([3; 32], 900)]), 300);
+        assert_eq!(need(2, &[]), 1150);
     }
 
     #[test]
