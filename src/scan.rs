@@ -79,6 +79,18 @@ fn hash_open(mut file: &std::fs::File, path: &Path) -> std::io::Result<Hash> {
     Ok(*h.finalize().as_bytes())
 }
 
+/// A small file with its contents. `None` if it changed meanwhile.
+pub fn read_small(path: &Path) -> std::io::Result<Option<(Contents, Vec<u8>)>> {
+    let file = std::fs::File::open(path)?;
+    let look = || Ok::<_, std::io::Error>(Item::new(&file.metadata()?)?.stamp());
+    let before = look()?;
+    let mut data = Vec::with_capacity(before.0.min(SMALL) as usize + 1);
+    // It may have grown a lot since it was listed.
+    std::io::Read::read_to_end(&mut std::io::Read::take(&file, SMALL + 1), &mut data)?;
+    let whole = data.len() as u64 == before.0 && before.0 <= SMALL && look()? == before;
+    Ok(whole.then(|| ((before.0, before.1, *blake3::hash(&data).as_bytes()), data)))
+}
+
 type Contents = (u64, (i64, u32), Hash);
 
 /// Size, time and hash. `None` if the file changed meanwhile.

@@ -22,7 +22,7 @@ TCP with TLS 1.3 was chosen over QUIC because it uses less CPU on a fast LAN.
 
 `send` needs no project and no Git. Each file or folder is one item:
 
-1. The sender lists and hashes it. Git folders and links are left out, and so are secrets inside folders.
+1. The sender lists it. If nothing there has that name yet, small files are sent while the rest is still being read. Otherwise it hashes everything first, to send only what is missing. Git folders and links are left out, and so are secrets inside folders.
 2. If the inbox has an identical item, under any number, nothing is sent. Files with the right content in an older version are copied instead of sent. For a changed large file, only the changed pieces travel.
 3. Everything arrives in a hidden folder inside the inbox and is verified there. The finished item is then moved into the inbox at once, so nothing half-finished is ever visible.
 4. A taken name gets the next free number. The move fails if the name exists, so nothing can be replaced.

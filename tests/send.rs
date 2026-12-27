@@ -228,3 +228,25 @@ fn only_changed_pieces_of_large_files_are_sent() {
     }
     assert!(std::fs::read(inbox(&b).join("video.bin")).unwrap() == first);
 }
+
+#[test]
+fn interrupted_folder_of_small_files_continues() {
+    let (a, mut b) = two();
+    for i in 0..3000 {
+        a.write(&format!("many/d{}/f{i}.txt", i % 30), format!("file {i}"));
+    }
+    let mut child = a.command(&a.root(), &["send", "many", "laptop"]).stderr(std::process::Stdio::null()).spawn().unwrap();
+    let tree = inbox(&b).join(".agentsend/staging/tree");
+    let stored = || std::fs::read_dir(&tree).into_iter().flatten().flatten().map(|e| files(&e.path()).len()).sum::<usize>();
+    while stored() < 200 {
+        assert!(child.try_wait().unwrap().is_none(), "finished too soon");
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    b.kill_receiver();
+    assert_eq!(child.wait().unwrap().code(), Some(8));
+    assert!(names(&b).is_empty(), "an unfinished folder is visible");
+    b.receive();
+    send(&a, &["many", "laptop"]).ok();
+    assert_eq!(files(&inbox(&b).join("many")), files(&a.at("many")));
+    assert_eq!(names(&b), ["many"]);
+}

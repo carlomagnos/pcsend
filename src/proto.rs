@@ -4,19 +4,19 @@ use crate::delta::{Piece, Sketch};
 use crate::error::Error;
 use crate::git::RepoState;
 use crate::scan::{FileEntry, Hash};
-use crate::send::{Saved, SendPlan, SendRequest};
+use crate::send::{Offer, Saved, SendPlan};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-pub const VERSION: u32 = 7;
+pub const VERSION: u32 = 8;
 
 #[derive(Debug, Serialize, Deserialize)]
 pub enum Request {
     /// Sent at once, so the other PC can start looking at the folder.
     Hello(String),
     Sync(Box<SyncRequest>),
-    Send(SendRequest),
+    Send(Offer),
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -126,6 +126,8 @@ pub enum Reply {
     Ask(Questions),
     Plan(Box<Plan>),
     Done(Box<Report>, BaseUpdate),
+    /// True if small files can come before the list.
+    Ready(bool),
     SendPlan(SendPlan),
     Saved(Vec<Saved>),
     Failed(Error),

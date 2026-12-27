@@ -223,7 +223,7 @@ fn answer(folder: &Folder, git: &Git, q: Questions) -> Result<Answers> {
     Ok(Answers { contains, protected, reachable })
 }
 
-fn stopped(conn: &Conn) -> Result<()> {
+pub fn stopped(conn: &Conn) -> Result<()> {
     if conn.has_incoming() { err(Kind::Interrupted, "the other PC stopped the sync") } else { Ok(()) }
 }
 
@@ -393,7 +393,7 @@ pub fn send_files(
 }
 
 /// Prepares data on another thread while earlier data is being sent.
-fn ahead<T: Send>(make: impl FnOnce(mpsc::SyncSender<Result<T>>) + Send, mut send: impl FnMut(T) -> Result<()>) -> Result<()> {
+pub fn ahead<T: Send>(make: impl FnOnce(mpsc::SyncSender<Result<T>>) + Send, mut send: impl FnMut(T) -> Result<()>) -> Result<()> {
     std::thread::scope(|s| {
         let (tx, rx) = mpsc::sync_channel(8);
         s.spawn(move || make(tx));
