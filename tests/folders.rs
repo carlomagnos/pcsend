@@ -264,6 +264,50 @@ fn locked_file_there_changes_nothing() {
 }
 
 #[test]
+fn half_sent_large_file_continues() {
+    let (a, mut b) = two();
+    const SIZE: usize = 250_000_000;
+    let content = noise(1, SIZE);
+    a.write("app/big.bin", &content);
+    let mut sync = a
+        .command(&a.at("app"), &["sync", "laptop"])
+        .stderr(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let staging = b.at("app/.agentsend/staging");
+    let partial = || {
+        let found =
+            std::fs::read_dir(&staging).into_iter().flatten().flatten().find(|e| e.path().extension().is_some_and(|x| x == "partial"));
+        found.map(|e| e.path())
+    };
+    let size = || partial().and_then(|p| std::fs::metadata(p).ok()).map_or(0, |m| m.len());
+    while size() < 20_000_000 {
+        assert!(sync.try_wait().unwrap().is_none(), "finished too soon");
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    b.kill_receiver();
+    assert_eq!(sync.wait().unwrap().code(), Some(8));
+    let kept = size();
+    assert!(kept > 0 && kept < SIZE as u64 && !b.has("app/big.bin"));
+    b.receive();
+    // A damaged start is noticed, thrown away and sent again.
+    let good = std::fs::read(partial().unwrap()).unwrap();
+    let mut bad = good.clone();
+    bad[1000] ^= 1;
+    std::fs::write(partial().unwrap(), &bad).unwrap();
+    assert_eq!(a.sync("app", &b, &[]).code(7)["retryable"], true);
+    assert!(partial().is_none() && !b.has("app/big.bin"));
+    // An intact start is used.
+    std::fs::create_dir_all(&staging).unwrap();
+    std::fs::write(staging.join(format!("{}.partial", blake3::hash(&content).to_hex())), &good).unwrap();
+    let v = a.sync("app", &b, &[]).ok();
+    let sent = v["bytes_sent"].as_u64().unwrap();
+    assert!(sent < SIZE as u64 - kept + 1_000_000, "{kept} kept, {sent} sent");
+    assert!(std::fs::read(b.at("app/big.bin")).unwrap() == content);
+}
+
+#[test]
 fn interrupted_transfer_continues() {
     let (a, mut b) = two();
     for i in 0..40 {

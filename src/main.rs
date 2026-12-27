@@ -9,6 +9,7 @@ mod error;
 mod folder;
 mod git;
 mod gitfiles;
+mod handoff;
 mod net;
 mod pair;
 mod paths;

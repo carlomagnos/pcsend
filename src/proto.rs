@@ -7,7 +7,7 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 3;
 
 #[derive(Debug, Serialize, Deserialize)]
 pub enum Request {
@@ -129,6 +129,8 @@ pub struct Plan {
     pub report: Report,
     /// Contents they still need, with sizes.
     pub need: Vec<Hash>,
+    /// Large files that arrived in part, and how many bytes they have.
+    pub partial: Vec<(Hash, u64)>,
     /// Commits they already have.
     pub have: Vec<String>,
     /// False when they already have every commit and staged file.
@@ -149,7 +151,7 @@ pub enum Transfer {
     /// Small files, followed by one data frame with their contents joined.
     /// The flag says that `net::pack` compressed it.
     Batch(Vec<(Hash, u32)>, bool),
-    /// A large file, followed by exactly `1` bytes of data frames.
+    /// The rest of a large file, followed by exactly `1` bytes of data frames.
     File(Hash, u64),
     /// Nothing changed here since the scan. Apply it.
     Commit,

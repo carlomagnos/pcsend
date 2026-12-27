@@ -100,6 +100,11 @@ impl Staging {
         self.dir.join(format!("{}.part", crate::config::random_hex(8)))
     }
 
+    /// Where a large file grows while it arrives.
+    pub fn partial(&self, hash: &Hash) -> PathBuf {
+        self.dir.join(format!("{}.partial", hex(hash)))
+    }
+
     /// Copies a local file in, if it still has the expected content.
     pub fn copy_from(&self, from: &Path, hash: &Hash) -> Result<bool> {
         let temp = self.temp();
@@ -137,6 +142,10 @@ impl Staging {
         let mut files = vec![];
         all(&self.dir, &mut files);
         let keep = |p: &PathBuf| {
+            // Checked as a whole once the rest has arrived.
+            if p.extension().is_some_and(|e| e == "partial") {
+                return None;
+            }
             let hash = hash_file(p).ok().filter(|h| p.file_name().and_then(|n| n.to_str()) == Some(&hex(h)));
             if hash.is_none() {
                 let _ = std::fs::remove_file(p);
@@ -244,7 +253,7 @@ fn remove_empty_parents(root: &Path, path: &Path) {
     }
 }
 
-fn now() -> (String, String) {
+pub fn now() -> (String, String) {
     let secs = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64;
     let (days, t) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
     // Days to calendar date, by Howard Hinnant's algorithm.

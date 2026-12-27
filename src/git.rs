@@ -493,6 +493,11 @@ impl Git {
         self.look()?.state.ok_or_else(|| Error::new(Kind::Internal, "not a Git repo"))
     }
 
+    /// The latest commits of the current branch: short ID and subject.
+    pub fn recent(&self, count: usize) -> Result<Vec<String>> {
+        Ok(self.run(&["log", "--format=%h %s", "-n", &count.to_string(), "HEAD", "--"])?.lines().map(String::from).collect())
+    }
+
     /// First commits of the history, used to recognise the same repo.
     pub fn roots(&self) -> Result<Vec<String>> {
         // `--all` includes HEAD.

@@ -4,7 +4,7 @@ agentsend syncs one folder or Git repo from this PC to another PC you own, over 
 
 ## Scope
 
-In v1: `pair`, `receive`, `sync`, `sync --overwrite`, `--dry-run`, `restore`, and JSON output, on 64-bit Windows.
+In v1: `pair`, `receive`, `sync`, `sync --overwrite`, `--dry-run`, `handoff`, `restore`, and JSON output, on 64-bit Windows.
 
 Not in v1: two-way sync in one command, submodules, linked worktrees on the receiving PC, shallow or partial clones, empty folders, macOS and Linux.
 
@@ -41,6 +41,10 @@ In a repo, commits also explain a difference. If the other PC's file is committe
 - A branch that is behind is moved forward.
 - If both PCs have new commits on a branch, ours arrives as `agentsend/<pc>/<branch>`. If that is the current branch, the other PC's working files are left alone.
 - If the other PC's current commit is part of ours, it follows our current branch, commit and staged changes.
+
+### Handoff
+
+`handoff` updates a marked section in `HANDOFF.md`, then runs a normal sync. It never touches text outside its markers, and refuses if they are damaged or if the file is ignored. If the state is the same as last time, the file does not change. If the sync fails before reaching the other PC, the file is put back.
 
 ### Overwrite
 
@@ -79,7 +83,7 @@ Files already tracked by Git do sync even if they look like secrets, with a warn
 1. The sender lists and hashes its files with BLAKE3. Hashes are remembered, and reused while a file's size and time stay the same.
 2. Both PCs split their file list into 256 parts and compare a digest of each. Only parts that differ are sent. The receiver answers with a plan.
 3. Only missing content is sent, compressed when that helps. Small files travel in batches. Content the receiver already has under another name is copied locally.
-4. Files are staged and verified. An interrupted sync keeps finished files, so the next run continues from there. A file cut off halfway is sent again.
+4. Files are staged and verified. An interrupted sync keeps finished files, so the next run continues from there. A file over 1 MB that was cut off continues from where it stopped, and its whole content is verified at the end.
 5. If anything changed on either PC in the meantime, nothing is applied.
 
 ## Speed
@@ -108,6 +112,7 @@ None of this decides what is safe to replace. Just before applying, both PCs che
 | `gitfiles.rs` | Reads and writes Git's own files |
 | `plan.rs` | The rules above, as pure functions |
 | `client.rs`, `server.rs` | The two sides of a sync |
+| `handoff.rs` | The section in `HANDOFF.md` |
 | `apply.rs` | Backup, apply, rollback, restore |
 | `service.rs` | Background receiver, firewall, start at login |
 

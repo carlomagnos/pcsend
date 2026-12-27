@@ -13,7 +13,7 @@ Synced to laptop (D:\projects\shop) over lan in 0.4 s.
 ```
 
 - **Whole repos.** Branches, tags, stashes, staged changes and uncommitted work all arrive.
-- **Only what changed is sent.** Contents are compared by hash and verified on arrival.
+- **Only what changed is sent.** Contents are compared by hash and verified on arrival. Interrupted syncs continue where they stopped, even inside a large file.
 - **Fast.** On a test PC, a repo with 10,000 files syncs in about 0.2 s when nothing changed, 0.4 s after an edit and 0.9 s after a commit.
 - **Nothing is lost.** If both PCs changed a file, both versions are kept. Anything replaced or deleted is backed up first.
 - **Secrets stay put.** Ignored files, `.env` files and private keys are never sent or deleted.
@@ -95,6 +95,16 @@ Dry run: nothing was changed on laptop (D:\projects\shop).
 
 A real run prints the same warning, makes the backup and continues.
 
+### Hand off work
+
+```powershell
+agentsend handoff laptop --note "Login works. Next: fix the logout test"
+```
+
+This writes a summary to `HANDOFF.md`, then runs a normal sync. The summary has the branch, latest commits, uncommitted changes and your note, so you or an agent can continue on the other PC. Each handoff replaces only its own marked section. The rest of the file stays as you wrote it.
+
+Use `--note-file <file>` for longer notes, or `--note-file -` to read from standard input.
+
 ### Undo a sync
 
 Run this **on the PC that was changed**:
@@ -124,6 +134,7 @@ Add `--json` to any command to get one JSON object on standard output:
 | `conflicts` | Files changed on both PCs, and where your version was saved |
 | `at_risk` | With `--overwrite`: work that exists only on the other PC |
 | `backup_id`, `restore_command` | How to undo this sync, on the other PC |
+| `handoff` | With `handoff`: the file, its new content, and whether it changed |
 | `truncated` | True if a list was cut at 100 entries. `--full` lists everything |
 
 `pair --json` is the exception. It prints the code as a first JSON line, then the result.
@@ -144,6 +155,8 @@ Add `--json` to any command to get one JSON object on standard output:
 | 11 | Setup problem, for example Git is missing | After fixing it |
 | 12 | Busy, for example a merge is in progress | Later |
 | 20 | Synced, but something needs merging | No |
+
+[`skills/agentsend/SKILL.md`](skills/agentsend/SKILL.md) teaches this to an agent. For Claude Code, copy the `skills/agentsend` folder to `%USERPROFILE%\.claude\skills`.
 
 A safe routine for an agent:
 

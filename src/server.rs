@@ -11,10 +11,10 @@ use crate::paths;
 use crate::plan::{self, FileRules, Files, Op, Relation};
 use crate::proto::*;
 use crate::quick::{self, GitStamp, Known, Now};
-use crate::scan::{self, FileEntry, Hash, hash_file};
+use crate::scan::{self, FileEntry, Hash, SMALL, hash_file};
 use rayon::prelude::*;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::io::Write;
+use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::Child;
 use std::sync::{Mutex, OnceLock, mpsc};
@@ -415,6 +415,15 @@ fn sync(conn: &mut Conn, config: &Config, peer: &Peer, mut req: SyncRequest, ear
     }
     let need: Vec<Hash> =
         wanted.keys().filter(|h| !local.contains_key(*h) && !staging.as_ref().is_some_and(|s| s.has(h))).copied().collect();
+    let mut partial: HashMap<Hash, u64> = HashMap::new();
+    if let Some(s) = &staging {
+        for h in need.iter().filter(|h| wanted[*h] > SMALL) {
+            let have = std::fs::metadata(s.partial(h)).map_or(0, |m| m.len());
+            if have > 0 && have < wanted[h] {
+                partial.insert(*h, have);
+            }
+        }
+    }
     let free = free_space(if new && req.dry_run { folder.path.parent().unwrap_or(&folder.path) } else { &folder.path });
     if free.is_some_and(|free| free < space + (64 << 20)) {
         let message = format!("not enough disk space there: {} MB needed", (space >> 20) + 64);
@@ -438,6 +447,7 @@ fn sync(conn: &mut Conn, config: &Config, peer: &Peer, mut req: SyncRequest, ear
     conn.send(&Reply::Plan(Box::new(Plan {
         report: report.clone(),
         need: need.clone(),
+        partial: partial.iter().map(|(h, n)| (*h, *n)).collect(),
         have,
         wants_history,
         changes,
@@ -454,8 +464,15 @@ fn sync(conn: &mut Conn, config: &Config, peer: &Peer, mut req: SyncRequest, ear
     };
     let last = apply::placed_by_move(&files.ops);
     let need: HashMap<Hash, &FileEntry> = need.iter().map(|h| (*h, last[h])).collect();
-    let receiver =
-        Receiver { git, staging: &staging, need: &need, repo: our_repo.is_some(), ids: Mutex::default(), blobs: OnceLock::new() };
+    let receiver = Receiver {
+        git,
+        staging: &staging,
+        need: &need,
+        partial: &partial,
+        repo: our_repo.is_some(),
+        ids: Mutex::default(),
+        blobs: OnceLock::new(),
+    };
     receiver.run(conn)?;
     blobs.extend(receiver.ids.into_inner().unwrap());
     let rebuilt = match receiver.blobs.into_inner() {
@@ -668,6 +685,7 @@ struct Receiver<'a> {
     git: &'a Git,
     staging: &'a Staging,
     need: &'a HashMap<Hash, &'a FileEntry>,
+    partial: &'a HashMap<Hash, u64>,
     repo: bool,
     /// Git's IDs of the small files that arrived.
     ids: Mutex<HashMap<Hash, [u8; 20]>>,
@@ -794,10 +812,17 @@ impl Receiver<'_> {
     }
 
     fn read_large(&self, conn: &mut Conn, hash: Hash, size: u64) -> Result<()> {
-        let f = self.wanted(&hash, size)?;
-        let temp = self.staging.temp();
-        let mut file = std::fs::File::create(&temp).context("cannot store a file there")?;
+        let have = self.partial.get(&hash).copied().unwrap_or(0);
+        let f = self.need.get(&hash).filter(|f| f.size - have == size);
+        let f = f.ok_or_else(|| Error::new(Kind::Rejected, "a file was sent that was not requested"))?;
+        let temp = self.staging.partial(&hash);
         let mut hasher = blake3::Hasher::new();
+        if have > 0 {
+            hasher.update_mmap_rayon(&temp).context("cannot read a file there")?;
+        }
+        let file = std::fs::File::options().write(true).create(true).truncate(have == 0).open(&temp);
+        let mut file = file.context("cannot store a file there")?;
+        file.seek(SeekFrom::Start(have)).context("cannot store a file there")?;
         let mut left = size;
         while left > 0 {
             match conn.frame_in()? {

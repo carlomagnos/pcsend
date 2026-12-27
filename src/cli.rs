@@ -5,7 +5,7 @@ use crate::config::{Config, Peer};
 use crate::error::{EXIT_NEEDS_ATTENTION, Error, Kind, Result, err};
 use crate::folder::Folder;
 use crate::proto::{AtRisk, Conflict, Report};
-use crate::{apply, net, pair, service};
+use crate::{apply, handoff, net, pair, service};
 use clap::{Args, Parser, Subcommand};
 use serde_json::{Value, json};
 use std::io::Write;
@@ -39,6 +39,8 @@ enum Cmd {
     Receive(ReceiveArgs),
     /// Sync the current folder to a paired PC
     Sync(SyncArgs),
+    /// Write a summary to HANDOFF.md, then sync, so work can continue on the other PC
+    Handoff(HandoffArgs),
     /// Bring back what a sync replaced or deleted. Run it on the PC that was changed
     Restore(RestoreArgs),
 }
@@ -117,6 +119,30 @@ struct SyncArgs {
 }
 
 #[derive(Args)]
+struct HandoffArgs {
+    /// Name of the paired PC
+    device: String,
+    /// What to do next, or anything the next person or agent should know
+    #[arg(long, value_name = "TEXT")]
+    note: Option<String>,
+    /// Read the note from a file, or from standard input with -
+    #[arg(long, value_name = "FILE", conflicts_with = "note")]
+    note_file: Option<PathBuf>,
+    /// Folder to hand off instead of the current one
+    #[arg(long, value_name = "FOLDER")]
+    path: Option<PathBuf>,
+    /// Show the summary and what would be synced, without changing anything
+    #[arg(long)]
+    dry_run: bool,
+    /// Address of the other PC, if it is not found automatically
+    #[arg(long, value_name = "IP")]
+    address: Option<String>,
+    /// List every file instead of the first 100 of each kind
+    #[arg(long)]
+    full: bool,
+}
+
+#[derive(Args)]
 struct RestoreArgs {
     /// Backup to restore. Leave out to list them
     id: Option<String>,
@@ -153,7 +179,8 @@ pub fn main() -> i32 {
     let result = Config::open().and_then(|c| match cli.command {
         Cmd::Pair(a) => run_pair(&c, a, cli.json),
         Cmd::Receive(a) => run_receive(&c, a),
-        Cmd::Sync(a) => run_sync(&c, a, cli.json),
+        Cmd::Sync(a) => run_sync(&c, a),
+        Cmd::Handoff(a) => run_handoff(&c, a),
         Cmd::Restore(a) => run_restore(&c, a),
     });
     finish(cli.json, result)
@@ -324,7 +351,7 @@ fn risk_text(r: &AtRisk, limit: usize) -> String {
     t
 }
 
-fn run_sync(config: &Config, a: SyncArgs, json: bool) -> Result<Output> {
+fn run_sync(config: &Config, a: SyncArgs) -> Result<Output> {
     let started = Instant::now();
     let limit = if a.full { usize::MAX } else { 100 };
     let opts = Options { path: a.path, device: a.device, address: a.address, overwrite: a.overwrite, dry_run: a.dry_run };
@@ -345,7 +372,42 @@ fn run_sync(config: &Config, a: SyncArgs, json: bool) -> Result<Output> {
     if attention && !opts.dry_run {
         out.code = EXIT_NEEDS_ATTENTION;
     }
-    let _ = json;
+    Ok(out)
+}
+
+fn run_handoff(config: &Config, a: HandoffArgs) -> Result<Output> {
+    let note = match &a.note_file {
+        Some(f) => {
+            let text = if f.as_os_str() == "-" { std::io::read_to_string(std::io::stdin()) } else { std::fs::read_to_string(f) };
+            Some(text.map_err(|e| Error::new(Kind::Usage, format!("cannot read the note: {e}")))?)
+        }
+        None => a.note,
+    };
+    let folder = Folder::source(a.path.as_deref())?;
+    config.find_peer(&a.device)?;
+    let git = folder.git(&config.home)?;
+    if folder.repo {
+        git.check_supported(Kind::Source)?;
+    }
+    let update = handoff::prepare(&folder, &git, &config.name()?, note.as_deref())?;
+    if !a.dry_run {
+        update.write()?;
+    }
+    let sync = SyncArgs { device: a.device, path: a.path, overwrite: false, dry_run: a.dry_run, address: a.address, full: a.full };
+    let mut out = run_sync(config, sync).inspect_err(|e| {
+        // After these errors the other PC may already have the new version.
+        let unsure = matches!(e.kind, Kind::Interrupted | Kind::Checksum | Kind::Internal);
+        if !a.dry_run && !unsure {
+            update.undo();
+        }
+    })?;
+    out.json["mode"] = "handoff".into();
+    out.json["handoff"] = json!({"file": handoff::FILE, "changed": update.changed(), "content": update.new});
+    out.text = match (a.dry_run, update.changed()) {
+        (true, true) => format!("{} would become:\n\n{}\n{}", handoff::FILE, update.new.trim_end(), out.text),
+        (_, true) => format!("Updated {}.\n{}", handoff::FILE, out.text),
+        (_, false) => format!("{} was already up to date.\n{}", handoff::FILE, out.text),
+    };
     Ok(out)
 }
 

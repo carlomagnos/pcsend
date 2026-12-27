@@ -107,7 +107,7 @@ Delete `C:\agentsend-test\big` on B and `C:\agentsend-a\big\.agentsend` on A. St
 
 - [ ] A stops with a clear message, and `$LASTEXITCODE` is 8.
 - [ ] `big.bin` is not in the folder on B.
-- [ ] After plugging it back in, the same command finishes.
+- [ ] After plugging it back in, the same command finishes, and sends only the rest of the file.
 
 ## 7. Tailscale
 

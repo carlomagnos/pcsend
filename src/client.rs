@@ -12,7 +12,7 @@ use crate::scan::{self, FileEntry, Hash, SMALL, Scan};
 use crate::{apply, paths};
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::Child;
 use std::sync::mpsc;
@@ -147,7 +147,7 @@ pub fn sync(config: &Config, opts: &Options, warn: impl FnOnce(&Report)) -> Resu
         std::thread::scope(|threads| {
             // Git prepares the history while files are being sent.
             let pack = history.map(|s| threads.spawn(|| start_pack(&git, s, &now, &plan, &blobs)));
-            send_files(&mut conn, &folder.path, &scan, &plan.need)?;
+            send_files(&mut conn, &folder.path, &scan, &plan)?;
             match pack {
                 Some(p) => send_pack(&mut conn, p.join().expect("no panic")?),
                 None => Ok(()),
@@ -265,9 +265,10 @@ fn send_pack(conn: &mut Conn, mut child: Child) -> Result<()> {
     if count > 0 { conn.queue(&Transfer::PackEnd) } else { Ok(()) }
 }
 
-fn send_files(conn: &mut Conn, root: &Path, scan: &Scan, need: &[Hash]) -> Result<()> {
+fn send_files(conn: &mut Conn, root: &Path, scan: &Scan, plan: &Plan) -> Result<()> {
     let by_hash: HashMap<Hash, &FileEntry> = scan.files.values().map(|f| (f.hash, f)).collect();
-    let files: Vec<&FileEntry> = need
+    let files: Vec<&FileEntry> = plan
+        .need
         .iter()
         .map(|h| by_hash.get(h).copied().ok_or_else(|| Error::new(Kind::Rejected, "unknown content was requested")))
         .collect::<Result<_>>()?;
@@ -314,12 +315,15 @@ fn send_files(conn: &mut Conn, root: &Path, scan: &Scan, need: &[Hash]) -> Resul
         },
     )?;
     for f in large {
-        conn.queue(&Transfer::File(f.hash, f.size))?;
+        // Continues where an interrupted sync stopped.
+        let have = plan.partial.iter().find(|(h, n)| *h == f.hash && *n < f.size).map_or(0, |(_, n)| *n);
+        conn.queue(&Transfer::File(f.hash, f.size - have))?;
         ahead(
             |out| {
                 let read = || -> Result<()> {
                     let mut file = std::fs::File::open(root.join(&f.path)).map_err(|_| changed(f))?;
-                    let (mut left, mut compress) = (f.size, true);
+                    file.seek(SeekFrom::Start(have)).map_err(|_| changed(f))?;
+                    let (mut left, mut compress) = (f.size - have, true);
                     while left > 0 {
                         let mut chunks = vec![];
                         while left > 0 && chunks.len() < 8 {
