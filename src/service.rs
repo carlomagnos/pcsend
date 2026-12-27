@@ -45,7 +45,7 @@ pub fn running(config: &Config) -> Result<Option<Running>> {
     Ok(std::fs::read(config.home.join("receive.json")).ok().and_then(|d| serde_json::from_slice(&d).ok()))
 }
 
-fn log(config: &Config, line: &str) {
+pub fn log(config: &Config, line: &str) {
     use std::io::Write;
     let path = config.home.join("receive.log");
     if std::fs::metadata(&path).is_ok_and(|m| m.len() > 1 << 20) {

@@ -18,9 +18,11 @@ mod plan;
 mod proto;
 mod quick;
 mod scan;
+mod send;
 mod server;
 mod service;
 mod tls;
+mod watch;
 
 fn main() {
     std::process::exit(cli::main());

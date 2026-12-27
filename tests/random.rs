@@ -46,6 +46,15 @@ fn contents(pc: &Pc) -> Contents {
     if pc.has(P) { files(&pc.at(P)).into_iter().map(|(k, (_, d))| (k, d)).collect() } else { Contents::new() }
 }
 
+/// What a plain folder's ignore rules say about a path.
+fn covered(all: &Contents, path: &str) -> bool {
+    let rules = all.get(".gitignore").map(|d| String::from_utf8_lossy(d).into_owned()).unwrap_or_default();
+    rules.lines().any(|r| match r.strip_prefix('*') {
+        Some(end) => path.ends_with(end),
+        None => path == r || (r.ends_with('/') && path.starts_with(r)),
+    })
+}
+
 /// Runs Git where failing is fine, such as a merge with conflicts.
 fn try_git(pc: &Pc, args: &[&str]) -> (bool, String) {
     if !pc.has(P) {
@@ -182,14 +191,7 @@ impl World {
     fn protected(&self, i: usize) -> HashSet<String> {
         let all = contents(&self.pcs[i]);
         if !self.repo {
-            let rules = all.get(".gitignore").map(|d| String::from_utf8_lossy(d).into_owned()).unwrap_or_default();
-            let covered = |k: &String| {
-                rules.lines().any(|r| match r.strip_prefix('*') {
-                    Some(end) => k.ends_with(end),
-                    None => k == r || (r.ends_with('/') && k.starts_with(r)),
-                })
-            };
-            return all.keys().filter(|k| *k == SECRET || covered(k)).cloned().collect();
+            return all.keys().filter(|k| *k == SECRET || covered(&all, k)).cloned().collect();
         }
         let ignored = try_git(&self.pcs[i], &["ls-files", "-o", "-i", "--exclude-standard", "-z"]).1;
         let tracked = try_git(&self.pcs[i], &["ls-files", "-z"]).1;
@@ -245,8 +247,19 @@ impl World {
             return;
         }
         if let Some(dry) = planned {
-            for key in ["added", "changed", "deleted", "conflicts", "changed_there", "only_there", "held_back", "blocked", "git", "at_risk"]
-            {
+            for key in [
+                "added",
+                "changed",
+                "deleted",
+                "conflicts",
+                "changed_there",
+                "only_there",
+                "deleted_there",
+                "held_back",
+                "blocked",
+                "git",
+                "at_risk",
+            ] {
                 if dry.json[key] != v[key] {
                     self.fail(seed, format!("the dry run said otherwise about {key}: {}", dry.json), v);
                 }
@@ -271,7 +284,7 @@ impl World {
         let mut explained = mentioned("blocked", "path");
         explained.extend(mentioned("skipped", "path"));
         if !overwrite {
-            for key in ["conflicts", "changed_there", "held_back"] {
+            for key in ["conflicts", "changed_there", "deleted_there", "held_back"] {
                 explained.extend(mentioned(key, "path"));
             }
         }
@@ -283,7 +296,7 @@ impl World {
         if overwrite {
             for p in new.keys().filter(|p| !ours.contains_key(*p) && !protected[j].contains(*p)) {
                 // Ignored by the sending PC's rules.
-                let ignored = if self.repo { try_git(&self.pcs[i], &["check-ignore", "-q", "--", p]).0 } else { false };
+                let ignored = if self.repo { try_git(&self.pcs[i], &["check-ignore", "-q", "--", p]).0 } else { covered(ours, p) };
                 if !ignored && !explained.contains(p) && p != SECRET {
                     self.fail(seed, format!("{p} is still there after a mirror"), v);
                 }

@@ -6,7 +6,7 @@ use crate::git::{Head, RepoState};
 use crate::paths;
 use crate::proto::{Conflict, GitReport};
 use crate::scan::{FileEntry, Hash};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 pub type Files = BTreeMap<String, FileEntry>;
 
@@ -50,6 +50,8 @@ pub struct FilePlan {
     pub changed_there: Vec<String>,
     /// Exist only there.
     pub only_there: Vec<String>,
+    /// Unchanged here since the last sync, and deleted there.
+    pub deleted_there: Vec<String>,
 }
 
 pub struct FileRules<'a> {
@@ -57,6 +59,8 @@ pub struct FileRules<'a> {
     /// Relation between the checked-out commits, if both sides have one.
     pub head: Option<Relation>,
     pub base: &'a BTreeMap<String, Hash>,
+    /// Tracked files that were deleted there, but not in a commit.
+    pub deleted: &'a HashSet<String>,
     pub our_name: &'a str,
 }
 
@@ -64,7 +68,18 @@ pub fn files(ours: &Files, theirs: &Files, rules: &FileRules) -> FilePlan {
     let mut plan = FilePlan::default();
     for (key, f) in ours {
         let Some(g) = theirs.get(key) else {
-            plan.ops.push(Op::Add(f.clone()));
+            // A tracked file can also be missing because they are on another branch.
+            let unchanged = rules.base.get(key) == Some(&f.hash);
+            let deleted = if f.tracked {
+                (unchanged && rules.deleted.contains(key)) || (f.clean && rules.head == Some(Relation::TheirsNewer))
+            } else {
+                unchanged
+            };
+            if deleted && !rules.overwrite {
+                plan.deleted_there.push(f.path.clone());
+            } else {
+                plan.ops.push(Op::Add(f.clone()));
+            }
             continue;
         };
         if f.hash == g.hash {
@@ -268,7 +283,7 @@ mod tests {
 
     fn run(ours: &[FileEntry], theirs: &[FileEntry], base: &[(&str, u8)], head: Option<Relation>, overwrite: bool) -> FilePlan {
         let base = base.iter().map(|(p, c)| (p.to_string(), [*c; 32])).collect();
-        files(&set(ours), &set(theirs), &FileRules { overwrite, head, base: &base, our_name: "pc" })
+        files(&set(ours), &set(theirs), &FileRules { overwrite, head, base: &base, deleted: &HashSet::new(), our_name: "pc" })
     }
 
     #[test]
@@ -276,6 +291,18 @@ mod tests {
         let p = run(&[f("a", 1, false)], &[f("b", 2, false)], &[], None, false);
         assert!(matches!(&p.ops[..], [Op::Add(x)] if x.path == "a"));
         assert_eq!(p.only_there, ["b"]);
+    }
+
+    #[test]
+    fn deleted_files_only_return_when_they_changed() {
+        let p = run(&[f("a", 1, false)], &[], &[("a", 1)], None, false);
+        assert!(p.ops.is_empty());
+        assert_eq!(p.deleted_there, ["a"]);
+        assert_eq!(run(&[f("a", 2, false)], &[], &[("a", 1)], None, false).ops.len(), 1);
+        assert_eq!(run(&[f("a", 1, false)], &[], &[("a", 1)], None, true).ops.len(), 1);
+        // Tracked: their newer commit removed it, or they are on another branch.
+        assert!(run(&[f("a", 1, true)], &[], &[], Some(Relation::TheirsNewer), false).ops.is_empty());
+        assert_eq!(run(&[f("a", 1, true)], &[], &[("a", 1)], Some(Relation::OursNewer), false).ops.len(), 1);
     }
 
     #[test]

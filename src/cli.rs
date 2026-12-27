@@ -5,12 +5,13 @@ use crate::config::{Config, Peer};
 use crate::error::{EXIT_NEEDS_ATTENTION, Error, Kind, Result, err};
 use crate::folder::Folder;
 use crate::proto::{AtRisk, Conflict, Report};
-use crate::{apply, handoff, net, pair, service};
+use crate::watch::{self, Watcher};
+use crate::{apply, handoff, net, pair, send, service};
 use clap::{Args, Parser, Subcommand};
 use serde_json::{Value, json};
 use std::io::Write;
 use std::path::PathBuf;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 const EXIT_CODES: &str = "Exit codes:
   0  done                       7  data arrived damaged (retry)
@@ -33,16 +34,34 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Pair two PCs once: run without a code on one, then with its code on the other
-    Pair(PairArgs),
-    /// Receive syncs in the background
-    Receive(ReceiveArgs),
+    /// Send files or folders to a paired PC's inbox
+    Send(SendArgs),
     /// Sync the current folder to a paired PC
     Sync(SyncArgs),
+    /// List paired PCs and whether they are online
+    Devices,
+    /// Pair two PCs once: run without a code on one, then with its code on the other
+    Pair(PairArgs),
+    /// Receive files and syncs in the background
+    Receive(ReceiveArgs),
     /// Write a summary to HANDOFF.md, then sync, so work can continue on the other PC
     Handoff(HandoffArgs),
     /// Bring back what a sync replaced or deleted. Run it on the PC that was changed
     Restore(RestoreArgs),
+}
+
+#[derive(Args)]
+#[command(override_usage = "agentsend send [OPTIONS] <FILES>... <DEVICE>")]
+struct SendArgs {
+    /// Files or folders, then the name of the paired PC
+    #[arg(required = true, num_args = 2.., value_names = ["FILES", "DEVICE"])]
+    what: Vec<PathBuf>,
+    /// Also send files inside folders that look like secrets, such as .env
+    #[arg(long)]
+    include_secrets: bool,
+    /// Address of the other PC, if it is not found automatically
+    #[arg(long, value_name = "IP")]
+    address: Option<String>,
 }
 
 #[derive(Args)]
@@ -68,9 +87,12 @@ struct PairArgs {
 
 #[derive(Args)]
 struct ReceiveArgs {
-    /// Folder that holds your synced projects. Needed the first time
+    /// Folder that holds your synced projects. Needed before others can sync to this PC
     #[arg(long, value_name = "FOLDER")]
     root: Option<PathBuf>,
+    /// Folder for files that others send. Normally Downloads\\agentsend
+    #[arg(long, value_name = "FOLDER")]
+    inbox: Option<PathBuf>,
     /// Port to listen on
     #[arg(long)]
     port: Option<u16>,
@@ -110,6 +132,9 @@ struct SyncArgs {
     /// Show what would happen without changing anything
     #[arg(long)]
     dry_run: bool,
+    /// Keep running, and sync shortly after every change
+    #[arg(long, conflicts_with_all = ["overwrite", "dry_run"])]
+    watch: bool,
     /// Address of the other PC, if it is not found automatically
     #[arg(long, value_name = "IP")]
     address: Option<String>,
@@ -177,9 +202,12 @@ pub fn main() -> i32 {
         }
     };
     let result = Config::open().and_then(|c| match cli.command {
+        Cmd::Send(a) => run_send(&c, a, cli.json),
+        Cmd::Devices => list_devices(&c),
         Cmd::Pair(a) => run_pair(&c, a, cli.json),
         Cmd::Receive(a) => run_receive(&c, a),
-        Cmd::Sync(a) => run_sync(&c, a),
+        Cmd::Sync(a) if a.watch => run_watch(&c, a, cli.json),
+        Cmd::Sync(a) => run_sync(&c, &a),
         Cmd::Handoff(a) => run_handoff(&c, a),
         Cmd::Restore(a) => run_restore(&c, a),
     });
@@ -211,25 +239,95 @@ fn finish(json: bool, result: Result<Output>) -> i32 {
     }
 }
 
+fn list_devices(config: &Config) -> Result<Output> {
+    let id = config.identity()?;
+    let peers = config.peers()?;
+    let online: Vec<Option<&str>> = std::thread::scope(|s| {
+        let jobs: Vec<_> = peers.iter().map(|p| s.spawn(|| net::dial(config, &id, p, None).ok().map(|(_, via)| via))).collect();
+        jobs.into_iter().map(|j| j.join().unwrap_or(None)).collect()
+    });
+    let list: Vec<Value> =
+        peers.iter().zip(&online).map(|(p, o)| json!({"name": p.name, "id": p.id, "online": o.is_some(), "via": o})).collect();
+    let mut text: String = peers
+        .iter()
+        .zip(&online)
+        .map(|(p, o)| format!("{}  {}\n", p.name, o.map_or("offline".into(), |v| format!("online ({v})"))))
+        .collect();
+    if peers.is_empty() {
+        text = "No paired PCs yet. Run `agentsend pair`".into();
+    }
+    output(json!({"devices": list}), text)
+}
+
+fn size(bytes: u64) -> String {
+    match bytes {
+        0..1_000_000 => format!("{:.0} KB", (bytes as f64 / 1e3).ceil()),
+        1_000_000..1_000_000_000 => format!("{:.1} MB", bytes as f64 / 1e6),
+        _ => format!("{:.2} GB", bytes as f64 / 1e9),
+    }
+}
+
+/// Shows progress on one line, in a terminal only.
+struct Progress {
+    start: Instant,
+    last: Option<Instant>,
+    on: bool,
+}
+
+impl Progress {
+    fn show(&mut self, done: u64, total: u64) {
+        let slow = self.start.elapsed() > Duration::from_millis(500);
+        if !self.on || !slow || self.last.is_some_and(|l| l.elapsed() < Duration::from_millis(200)) {
+            return;
+        }
+        self.last = Some(Instant::now());
+        let speed = done as f64 / self.start.elapsed().as_secs_f64();
+        let percent = (done * 100).checked_div(total).unwrap_or(100);
+        eprint!("\r{percent:3}%  {} of {}, {}/s        ", size(done), size(total), size(speed as u64));
+    }
+
+    fn clear(&self) {
+        if self.last.is_some() {
+            eprint!("\r{:60}\r", "");
+        }
+    }
+}
+
+fn run_send(config: &Config, mut a: SendArgs, json: bool) -> Result<Output> {
+    use std::io::IsTerminal;
+    let started = Instant::now();
+    let device = a.what.pop().unwrap_or_default().to_string_lossy().into_owned();
+    if a.what.is_empty() {
+        return err(Kind::Usage, "say what to send and where, for example: agentsend send photo.jpg laptop");
+    }
+    let mut progress = Progress { start: started, last: None, on: !json && std::io::stderr().is_terminal() };
+    let result =
+        send::send(config, &a.what, &device, a.address.as_deref(), a.include_secrets, &mut |done, total| progress.show(done, total));
+    progress.clear();
+    let o = result?;
+    let seconds = started.elapsed().as_secs_f64();
+    let mut text: String =
+        o.saved.iter().map(|s| format!("{} -> {}{}\n", s.name, s.path, if s.already { " (already there)" } else { "" })).collect();
+    o.skipped.iter().for_each(|(p, why)| text += &format!("Skipped {p}: {why}\n"));
+    if o.saved.iter().all(|s| s.already) {
+        text += &format!("{} already has everything. Nothing was sent.\n", o.device);
+    } else {
+        text += &format!("Sent {} ({}) to {} over {} in {seconds:.1} s.\n", plural(o.files, "file"), size(o.bytes), o.device, o.via);
+    }
+    output(
+        json!({
+            "device": o.device, "via": o.via,
+            "saved": o.saved.iter().map(|s| json!({"name": s.name, "path": s.path, "already_there": s.already})).collect::<Vec<_>>(),
+            "skipped": o.skipped.iter().map(|(p, why)| json!({"path": p, "reason": why})).collect::<Vec<_>>(),
+            "files": o.files, "bytes": o.bytes, "bytes_sent": o.bytes_sent, "seconds": (seconds * 1000.0).round() / 1000.0,
+        }),
+        text,
+    )
+}
+
 fn run_pair(config: &Config, a: PairArgs, json: bool) -> Result<Output> {
     if a.list {
-        let id = config.identity()?;
-        let peers = config.peers()?;
-        let online: Vec<Option<&str>> = std::thread::scope(|s| {
-            let jobs: Vec<_> = peers.iter().map(|p| s.spawn(|| net::dial(config, &id, p, None).ok().map(|(_, via)| via))).collect();
-            jobs.into_iter().map(|j| j.join().unwrap_or(None)).collect()
-        });
-        let list: Vec<Value> =
-            peers.iter().zip(&online).map(|(p, o)| json!({"name": p.name, "id": p.id, "online": o.is_some(), "via": o})).collect();
-        let mut text: String = peers
-            .iter()
-            .zip(&online)
-            .map(|(p, o)| format!("{}  {}\n", p.name, o.map_or("offline".into(), |v| format!("online ({v})"))))
-            .collect();
-        if peers.is_empty() {
-            text = "No paired PCs yet. Run `agentsend pair`".into();
-        }
-        return output(json!({"devices": list}), text);
+        return list_devices(config);
     }
     if let Some(name) = a.remove {
         let peer = config.find_peer(&name)?;
@@ -267,9 +365,14 @@ fn run_receive(config: &Config, a: ReceiveArgs) -> Result<Output> {
         return output(json!({}), "");
     }
     let mut settings = config.settings()?;
-    if a.root.is_some() || a.port.is_some() {
+    if a.root.is_some() || a.inbox.is_some() || a.port.is_some() {
         if let Some(root) = &a.root {
             settings.root = Some(service::check_root(root)?);
+        }
+        if let Some(inbox) = &a.inbox {
+            let full = std::path::absolute(inbox).map_err(|e| Error::new(Kind::Usage, e.to_string()))?;
+            std::fs::create_dir_all(&full).map_err(|e| Error::new(Kind::Usage, format!("cannot use {}: {e}", full.display())))?;
+            settings.inbox = Some(service::check_root(&full)?);
         }
         let new_port = a.port.is_some_and(|p| p != config.port().unwrap_or(0));
         if new_port && service::running(config)?.is_some() {
@@ -286,9 +389,6 @@ fn run_receive(config: &Config, a: ReceiveArgs) -> Result<Output> {
         service::uninstall()?;
         return output(json!({"installed": false}), "Removed the firewall rule and start at login");
     }
-    if !a.status && settings.root.is_none() {
-        return err(Kind::Usage, "choose where synced projects go, for example: agentsend receive --root D:\\projects");
-    }
     if a.foreground {
         service::serve(config)?;
         return output(json!({"running": false}), "Stopped");
@@ -303,13 +403,17 @@ fn run_receive(config: &Config, a: ReceiveArgs) -> Result<Output> {
     }
     let warnings = service::warnings();
     let root = settings.root.map(|r| r.display().to_string());
+    let inbox = config.inbox()?.display().to_string();
     let login = service::starts_at_login();
     let mut text = match &running {
         Some(r) => format!(
-            "Receiving into {} on port {}{}\n",
-            root.as_deref().unwrap_or("?"),
+            "Receiving on port {}{}\nFiles arrive in {inbox}\n{}\n",
             r.port,
-            if already { " (already running)" } else { "" }
+            if already { " (already running)" } else { "" },
+            match &root {
+                Some(r) => format!("Synced projects are in {r}"),
+                None => "Syncing to this PC is off. To allow it, choose a folder with --root".into(),
+            }
         ),
         None => "Not receiving\n".to_string(),
     };
@@ -317,7 +421,7 @@ fn run_receive(config: &Config, a: ReceiveArgs) -> Result<Output> {
     warnings.iter().for_each(|w| text += &format!("warning: {w}\n"));
     output(
         json!({
-            "running": running.is_some(), "already_running": already, "root": root,
+            "running": running.is_some(), "already_running": already, "root": root, "inbox": inbox,
             "port": running.as_ref().map(|r| r.port), "starts_at_login": login,
             "name": config.name()?, "warnings": warnings,
         }),
@@ -351,10 +455,11 @@ fn risk_text(r: &AtRisk, limit: usize) -> String {
     t
 }
 
-fn run_sync(config: &Config, a: SyncArgs) -> Result<Output> {
+fn run_sync(config: &Config, a: &SyncArgs) -> Result<Output> {
     let started = Instant::now();
     let limit = if a.full { usize::MAX } else { 100 };
-    let opts = Options { path: a.path, device: a.device, address: a.address, overwrite: a.overwrite, dry_run: a.dry_run };
+    let opts =
+        Options { path: a.path.clone(), device: a.device.clone(), address: a.address.clone(), overwrite: a.overwrite, dry_run: a.dry_run };
     let mut warned = AtRisk::default();
     let outcome = client::sync(config, &opts, |plan| {
         warned = plan.at_risk.clone();
@@ -375,6 +480,60 @@ fn run_sync(config: &Config, a: SyncArgs) -> Result<Output> {
     Ok(out)
 }
 
+/// Prints a result now instead of at the end.
+fn report(json: bool, result: Result<Output>) {
+    let _ = finish(json, result);
+    let _ = std::io::stdout().flush();
+}
+
+/// Syncs, waits for a change, and starts over. Ends only if it cannot work.
+fn run_watch(config: &Config, a: SyncArgs, json: bool) -> Result<Output> {
+    const FIRST_WAIT: Duration = Duration::from_secs(2);
+    const LONGEST_WAIT: Duration = Duration::from_secs(60);
+    let folder = Folder::source(a.path.as_deref())?;
+    let git = folder.git(&config.home)?;
+    // Created first, so a change during the sync is not missed.
+    let watcher = Watcher::new(&folder.path)?;
+    let (mut wait, mut last_error, mut first) = (FIRST_WAIT, String::new(), true);
+    loop {
+        let seen = watch::seen(&folder, &git).ok();
+        match run_sync(config, &a) {
+            Ok(o) => {
+                // Later syncs that changed nothing are not worth a line.
+                if first || o.json["changed_anything"] == true || !last_error.is_empty() {
+                    report(json, Ok(o));
+                }
+                if first && !json {
+                    println!("Watching {} for changes. Press Ctrl+C to stop.", folder.path.display());
+                }
+                (wait, first) = (FIRST_WAIT, false);
+                last_error.clear();
+                loop {
+                    watcher.changed(Duration::MAX);
+                    // Without a clear answer, a sync finds out.
+                    let now = watch::seen(&folder, &git).ok();
+                    if now.is_none() || now != seen {
+                        break;
+                    }
+                }
+            }
+            Err(e) if e.kind.retryable() || e.kind == Kind::Source || (e.kind == Kind::DiskFull && !first) => {
+                // The same problem is reported once, not on every try.
+                if e.message != last_error {
+                    last_error.clone_from(&e.message);
+                    report(json, Err(e));
+                    if !json {
+                        eprintln!("Trying again until it works.");
+                    }
+                }
+                watcher.changed(wait);
+                wait = (wait * 2).min(LONGEST_WAIT);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 fn run_handoff(config: &Config, a: HandoffArgs) -> Result<Output> {
     let note = match &a.note_file {
         Some(f) => {
@@ -393,8 +552,9 @@ fn run_handoff(config: &Config, a: HandoffArgs) -> Result<Output> {
     if !a.dry_run {
         update.write()?;
     }
-    let sync = SyncArgs { device: a.device, path: a.path, overwrite: false, dry_run: a.dry_run, address: a.address, full: a.full };
-    let mut out = run_sync(config, sync).inspect_err(|e| {
+    let sync =
+        SyncArgs { device: a.device, path: a.path, overwrite: false, dry_run: a.dry_run, watch: false, address: a.address, full: a.full };
+    let mut out = run_sync(config, &sync).inspect_err(|e| {
         // After these errors the other PC may already have the new version.
         let unsure = matches!(e.kind, Kind::Interrupted | Kind::Checksum | Kind::Internal);
         if !a.dry_run && !unsure {
@@ -444,7 +604,7 @@ fn describe(o: &Outcome, opts: &Options, limit: usize, seconds: f64) -> Result<O
             "uncommitted_count": k.uncommitted.len(),
         })
     });
-    let lists = [&r.added, &r.changed, &r.deleted, &r.changed_there, &r.only_there, &r.files_held_back];
+    let lists = [&r.added, &r.changed, &r.deleted, &r.changed_there, &r.only_there, &r.deleted_there, &r.files_held_back];
     let truncated = lists.iter().any(|l| l.len() > limit)
         || r.conflicts.len() > limit
         || r.renamed.len() > limit
@@ -462,11 +622,12 @@ fn describe(o: &Outcome, opts: &Options, limit: usize, seconds: f64) -> Result<O
         "added": cut(&r.added), "changed": cut(&r.changed), "deleted": cut(&r.deleted),
         "renamed": r.renamed.iter().take(limit).map(|(a, b)| json!({"from": a, "to": b})).collect::<Vec<_>>(),
         "conflicts": pairs(&r.conflicts, "path", "saved_as"),
-        "changed_there": cut(&r.changed_there), "only_there": cut(&r.only_there),
+        "changed_there": cut(&r.changed_there), "only_there": cut(&r.only_there), "deleted_there": cut(&r.deleted_there),
         "held_back": cut(&r.files_held_back), "blocked": reasons(&r.blocked),
         "skipped_secrets": cut(&o.scan.secrets), "tracked_secrets": cut(&o.scan.tracked_secrets),
         "skipped": reasons(&o.scan.skipped),
         "git": git, "at_risk": risk, "backup_id": r.backup_id, "restore_command": restore,
+        "changed_anything": !opts.dry_run && o.changed,
         "warnings": r.warnings, "truncated": truncated,
         "bytes_sent": o.bytes_sent, "seconds": (seconds * 1000.0).round() / 1000.0,
     });
@@ -491,6 +652,7 @@ fn describe(o: &Outcome, opts: &Options, limit: usize, seconds: f64) -> Result<O
     section("Changed on both PCs, both kept", r.conflicts.iter().map(|c| format!("{} (yours: {})", c.path, c.copy)).collect());
     section("Newer there, left alone", r.changed_there.clone());
     section("Only there, left alone", r.only_there.clone());
+    section("Deleted there, left deleted", r.deleted_there.clone());
     section("Held back until you merge", r.files_held_back.clone());
     section("Blocked", r.blocked.iter().map(|(p, w)| format!("{p}: {w}")).collect());
     if let Some(g) = &r.git {

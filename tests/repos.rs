@@ -304,6 +304,49 @@ fn names(pc: &Pc, folder: &str) -> Vec<String> {
 }
 
 #[test]
+fn repo_without_any_files_syncs() {
+    let (a, b) = two();
+    std::fs::create_dir_all(a.at("app")).unwrap();
+    a.git("app", &["init", "-q", "-b", "main"]);
+    a.commit("app", "a.txt", "1");
+    std::fs::remove_file(a.at("app/a.txt")).unwrap();
+    a.sync("app", &b, &[]).ok();
+    assert_eq!(a.snapshot("app"), b.snapshot("app"));
+}
+
+#[test]
+fn deleted_files_stay_deleted() {
+    let (a, b) = two();
+    std::fs::create_dir_all(a.at("app")).unwrap();
+    a.git("app", &["init", "-q", "-b", "main"]);
+    a.commit("app", "keep.txt", "1");
+    a.commit("app", "gone.txt", "1");
+    a.write("app/loose.txt", "1");
+    a.sync("app", &b, &[]).ok();
+    std::fs::remove_file(b.at("app/gone.txt")).unwrap();
+    std::fs::remove_file(b.at("app/loose.txt")).unwrap();
+    let v = a.sync("app", &b, &[]).ok();
+    assert_eq!(list(&v["deleted_there"]), ["gone.txt", "loose.txt"]);
+    assert!(!b.has("app/gone.txt") && !b.has("app/loose.txt"));
+    // The same once they committed the deletion.
+    b.git("app", &["commit", "-q", "-a", "-m", "remove"]);
+    a.sync("app", &b, &[]).ok();
+    assert!(!b.has("app/gone.txt"));
+    // An edit is newer than a deletion.
+    a.write("app/loose.txt", "2");
+    a.sync("app", &b, &[]).ok();
+    assert_eq!(b.read("app/loose.txt"), "2");
+    // Switching branches is not deleting.
+    a.git("app", &["checkout", "-q", "-b", "idea"]);
+    a.commit("app", "idea.txt", "1");
+    a.sync("app", &b, &["--overwrite"]).ok();
+    b.git("app", &["checkout", "-q", "main"]);
+    a.commit("app", "keep.txt", "2");
+    a.sync("app", &b, &[]).ok();
+    assert_eq!(a.snapshot("app"), b.snapshot("app"));
+}
+
+#[test]
 fn renames_that_only_change_case_arrive() {
     let (a, b) = two();
     std::fs::create_dir_all(a.at("app")).unwrap();

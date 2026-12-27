@@ -108,6 +108,16 @@ impl Staging {
         self.dir.join(format!("{}.partial", hex(hash)))
     }
 
+    /// How much of each large file arrived before an interruption.
+    pub fn partials<'a>(&self, files: impl Iterator<Item = &'a FileEntry>) -> HashMap<Hash, u64> {
+        files
+            .filter(|f| f.size > scan::SMALL)
+            .map(|f| (f.hash, f.size, std::fs::metadata(self.partial(&f.hash)).map_or(0, |m| m.len())))
+            .filter(|(_, size, have)| *have > 0 && have < size)
+            .map(|(hash, _, have)| (hash, have))
+            .collect()
+    }
+
     /// Copies a local file in, if it still has the expected content.
     pub fn copy_from(&self, from: &Path, hash: &Hash) -> Result<bool> {
         let temp = self.temp();
@@ -219,7 +229,7 @@ fn clear_readonly(path: &Path) {
 }
 
 /// Moves a file and fails if the target exists. Waits out short locks, such as a virus scan.
-fn move_new(from: &Path, to: &Path) -> std::io::Result<()> {
+pub fn move_new(from: &Path, to: &Path) -> std::io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
     let wide = |p: &Path| -> Vec<u16> {
         // The prefix allows paths longer than 260 characters.
@@ -531,7 +541,7 @@ fn change(
         scan::set_time(&temp, f.mtime);
         move_new(&temp, to).map_err(|e| busy(f, e))
     };
-    if facts.fresh {
+    if facts.fresh && !ops.is_empty() {
         copiers.par_iter().try_for_each(|f| copy(f, &staging.tree().join(&f.path)))?;
         move_tree(&staging.tree(), root).map_err(|e| Error::new(Kind::Busy, format!("cannot write files: {e}. Nothing was applied")))?;
     } else {

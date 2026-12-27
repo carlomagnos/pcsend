@@ -1,10 +1,10 @@
 # agentsend v1 design
 
-agentsend syncs one folder or Git repo from this PC to another PC you own, over LAN or Tailscale. It is made to be driven by scripts and AI agents, so every command is non-interactive, prints JSON on request, and has clear exit codes.
+agentsend sends files to another PC you own, and syncs folders and Git repos with it, over LAN or Tailscale. It is made to be driven by scripts and AI agents, so every command is non-interactive, prints JSON on request, and has clear exit codes.
 
 ## Scope
 
-In v1: `pair`, `receive`, `sync`, `sync --overwrite`, `--dry-run`, `handoff`, `restore`, and JSON output, on 64-bit Windows.
+In v1: `send`, `devices`, `pair`, `receive`, `sync`, `sync --overwrite`, `--dry-run`, `handoff`, `restore`, and JSON output, on 64-bit Windows.
 
 Not in v1: two-way sync in one command, submodules, linked worktrees on the receiving PC, shallow or partial clones, empty folders, macOS and Linux.
 
@@ -17,6 +17,15 @@ Not in v1: two-way sync in one command, submodules, linked worktrees on the rece
 | Git only | Uncommitted work would need temporary commits. | Rejected |
 
 TCP with TLS 1.3 was chosen over QUIC because it uses less CPU on a fast LAN.
+
+## Sending
+
+`send` needs no project and no Git. Each file or folder is one item:
+
+1. The sender lists and hashes it. Git folders and links are left out, and so are secrets inside folders.
+2. If the inbox has an identical item, under any number, nothing is sent. Files with the right content in an older version are copied instead of sent.
+3. Everything arrives in a hidden folder inside the inbox and is verified there. The finished item is then moved into the inbox at once, so nothing half-finished is ever visible.
+4. A taken name gets the next free number. The move fails if the name exists, so nothing can be replaced.
 
 ## Rules
 
@@ -127,6 +136,8 @@ A failure prints its seed and every step, and can be repeated with `AGENTSEND_TE
 | `proto.rs` | Messages |
 | `scan.rs`, `paths.rs` | Listing, ignore and secret rules, safe paths |
 | `git.rs` | Every call to Git |
+| `send.rs` | Sending, and the inbox |
+| `watch.rs` | Waits for changes, for `--watch` |
 | `delta.rs` | Finds the changed pieces of large files |
 | `quick.rs` | Notices changes without starting Git |
 | `gitfiles.rs` | Reads and writes Git's own files |

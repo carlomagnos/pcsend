@@ -4,17 +4,19 @@ use crate::delta::{Piece, Sketch};
 use crate::error::Error;
 use crate::git::RepoState;
 use crate::scan::{FileEntry, Hash};
+use crate::send::{Saved, SendPlan, SendRequest};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-pub const VERSION: u32 = 4;
+pub const VERSION: u32 = 6;
 
 #[derive(Debug, Serialize, Deserialize)]
 pub enum Request {
     /// Sent at once, so the other PC can start looking at the folder.
     Hello(String),
     Sync(Box<SyncRequest>),
+    Send(SendRequest),
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -124,6 +126,8 @@ pub enum Reply {
     Ask(Questions),
     Plan(Box<Plan>),
     Done(Box<Report>, BaseUpdate),
+    SendPlan(SendPlan),
+    Saved(Vec<Saved>),
     Failed(Error),
 }
 
@@ -181,6 +185,7 @@ pub struct Report {
     pub conflicts: Vec<Conflict>,
     pub changed_there: Vec<String>,
     pub only_there: Vec<String>,
+    pub deleted_there: Vec<String>,
     /// Left alone because of what is already there, with the reason.
     pub blocked: Vec<(String, String)>,
     /// Files that differ but stayed as they are because history diverged.

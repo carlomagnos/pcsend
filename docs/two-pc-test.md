@@ -83,7 +83,19 @@ On B, run the restore command that A printed.
 
 - [ ] `git log --oneline -1` shows `idea`, and `loose.txt` is back.
 
-## 5. Speed
+## 5. Sending files
+
+On A, with any photo and folder:
+
+```powershell
+agentsend send <photo> <folder> <B>
+agentsend send <photo> <B>
+```
+
+- [ ] Both are in `Downloads\agentsend` on B.
+- [ ] The second command says B already has it.
+
+## 6. Speed
 
 On A:
 
@@ -101,7 +113,7 @@ Needs PowerShell 7. This sends 5 GB, so gigabit Ethernet needs at least 43 secon
 
 Then sync a real project with many small files, and note the time: ______
 
-## 6. Interruption
+## 7. Interruption
 
 Delete `C:\agentsend-test\big` on B and `C:\agentsend-a\big\.agentsend` on A. Start the sync again and unplug B's network cable for a minute.
 
@@ -109,7 +121,7 @@ Delete `C:\agentsend-test\big` on B and `C:\agentsend-a\big\.agentsend` on A. St
 - [ ] `big.bin` is not in the folder on B.
 - [ ] After plugging it back in, the same command finishes, and sends only the rest of the file.
 
-## 7. Tailscale
+## 8. Tailscale
 
 With Tailscale connected on both, put them on different networks, for example B on a phone hotspot. On A:
 
@@ -120,7 +132,7 @@ agentsend sync <B>
 
 - [ ] B is online over `tailscale`, and the sync works.
 
-## 8. Restart
+## 9. Restart
 
 Restart B, log in, and run `agentsend pair --list` on A.
 

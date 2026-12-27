@@ -39,8 +39,12 @@ pub fn handle(conn: &mut Conn, config: &Config, peer: &Peer) -> Result<()> {
     conn.set_timeout(None)?;
     match request {
         Request::Hello(_) => err(Kind::Rejected, "unexpected message"),
-        Request::Sync(r) => {
-            let result = sync(conn, config, peer, *r, early);
+        Request::Sync(_) | Request::Send(_) => {
+            let result = match request {
+                Request::Sync(r) => sync(conn, config, peer, *r, early),
+                Request::Send(r) => crate::send::receive(conn, config, peer, r),
+                Request::Hello(_) => Ok(()),
+            };
             if let Err(e) = &result {
                 let _ = conn.send(&Reply::Failed(e.clone()));
                 conn.linger();
@@ -359,7 +363,8 @@ fn sync(conn: &mut Conn, config: &Config, peer: &Peer, mut req: SyncRequest, ear
         (Some(r), Some(t)) => plan::head_relation(&r.state, t, &|a, b| rel.get(a, b)),
         _ => None,
     };
-    let rules = FileRules { overwrite: req.overwrite, head, base: &base, our_name: &peer.name };
+    let deleted: HashSet<String> = look.changes.iter().filter(|(code, _)| code.contains('D')).map(|(_, p)| paths::key(p)).collect();
+    let rules = FileRules { overwrite: req.overwrite, head, base: &base, deleted: &deleted, our_name: &peer.name };
     let mut files = plan::files(&ours, &theirs, &rules);
     let follows_index = our_repo.zip(git_plan.as_ref()).is_some_and(|(r, p)| p.target.index == r.state.index);
     report.renamed = plan::renames(&ours, &theirs, req.overwrite, follows_index);
@@ -405,6 +410,7 @@ fn sync(conn: &mut Conn, config: &Config, peer: &Peer, mut req: SyncRequest, ear
     report.conflicts = files.conflicts.clone();
     report.changed_there = std::mem::take(&mut files.changed_there);
     report.only_there = std::mem::take(&mut files.only_there);
+    report.deleted_there = std::mem::take(&mut files.deleted_there);
     report.git = git_plan.as_ref().map(|g| g.report.clone());
     if req.overwrite {
         let reach = answers_for(&answers.reachable, lost.iter().map(|c| c.id.clone()))?;
@@ -426,17 +432,10 @@ fn sync(conn: &mut Conn, config: &Config, peer: &Peer, mut req: SyncRequest, ear
     }
     let need: Vec<Hash> =
         wanted.keys().filter(|h| !local.contains_key(*h) && !staging.as_ref().is_some_and(|s| s.has(h))).copied().collect();
-    let mut partial: HashMap<Hash, u64> = HashMap::new();
-    if let Some(s) = &staging {
-        for h in need.iter().filter(|h| wanted[*h] > SMALL) {
-            let have = std::fs::metadata(s.partial(h)).map_or(0, |m| m.len());
-            if have > 0 && have < wanted[h] {
-                partial.insert(*h, have);
-            }
-        }
-    }
+    let by_hash = apply::placed_by_move(&files.ops);
+    let partial = staging.as_ref().map(|s| s.partials(need.iter().map(|h| by_hash[h]))).unwrap_or_default();
     let mut sketches = vec![];
-    let mut old_versions: HashMap<Hash, (PathBuf, Vec<delta::Cut>)> = HashMap::new();
+    let mut old_versions: OldVersions = HashMap::new();
     if !req.dry_run {
         for op in &files.ops {
             let Op::Replace(old, new) = op else { continue };
@@ -489,10 +488,9 @@ fn sync(conn: &mut Conn, config: &Config, peer: &Peer, mut req: SyncRequest, ear
         Some(s) => s,
         None => Staging::open(&folder)?,
     };
-    let last = apply::placed_by_move(&files.ops);
-    let need: HashMap<Hash, &FileEntry> = need.iter().map(|h| (*h, last[h])).collect();
+    let need: HashMap<Hash, &FileEntry> = need.iter().map(|h| (*h, by_hash[h])).collect();
     let receiver = Receiver {
-        git,
+        git: Some(git),
         staging: &staging,
         need: &need,
         partial: &partial,
@@ -714,21 +712,38 @@ fn at_risk(
 type Batch = (Vec<(Hash, u32)>, bool, Vec<u8>);
 
 /// Stores what arrives, on several threads.
-struct Receiver<'a> {
-    git: &'a Git,
+pub struct Receiver<'a> {
+    /// Missing when only files arrive.
+    git: Option<&'a Git>,
     staging: &'a Staging,
     need: &'a HashMap<Hash, &'a FileEntry>,
     partial: &'a HashMap<Hash, u64>,
     /// Older versions of large files, and where their pieces are.
-    old: &'a HashMap<Hash, (PathBuf, Vec<delta::Cut>)>,
+    old: &'a OldVersions,
     repo: bool,
     /// Git's IDs of the small files that arrived.
     ids: Mutex<HashMap<Hash, [u8; 20]>>,
     blobs: OnceLock<BlobPack>,
 }
 
-impl Receiver<'_> {
-    fn run(&self, conn: &mut Conn) -> Result<()> {
+type OldVersions = HashMap<Hash, (PathBuf, Vec<delta::Cut>)>;
+
+impl<'a> Receiver<'a> {
+    /// Accepts files only.
+    pub fn plain(
+        staging: &'a Staging,
+        need: &'a HashMap<Hash, &'a FileEntry>,
+        partial: &'a HashMap<Hash, u64>,
+        old: &'a OldVersions,
+    ) -> Receiver<'a> {
+        Receiver { git: None, staging, need, partial, old, repo: false, ids: Mutex::default(), blobs: OnceLock::new() }
+    }
+
+    fn git(&self) -> Result<&Git> {
+        self.git.ok_or_else(|| Error::new(Kind::Rejected, "unexpected message"))
+    }
+
+    pub fn run(&self, conn: &mut Conn) -> Result<()> {
         let failure: Mutex<Option<Error>> = Mutex::default();
         let (tx, rx) = mpsc::sync_channel::<Batch>(16);
         let rx = Mutex::new(rx);
@@ -807,7 +822,7 @@ impl Receiver<'_> {
                 Transfer::Cancel(e) => return Err(e),
                 Transfer::PackEnd => return err(Kind::Rejected, "unexpected message"),
                 Transfer::Blobs(list) => {
-                    if !list.iter().all(|h| self.need.contains_key(h)) || self.blobs.set(BlobPack::start(self.git, list)?).is_err() {
+                    if !list.iter().all(|h| self.need.contains_key(h)) || self.blobs.set(BlobPack::start(self.git()?, list)?).is_err() {
                         return err(Kind::Rejected, "unexpected message");
                     }
                 }
@@ -825,7 +840,7 @@ impl Receiver<'_> {
 
     /// Git checks the pack while more data arrives.
     fn read_pack(&self, conn: &mut Conn) -> Result<Child> {
-        let mut child = self.git.unpack()?;
+        let mut child = self.git()?.unpack()?;
         let mut stdin = child.stdin.take().expect("piped");
         loop {
             match conn.frame_in()? {
@@ -931,7 +946,7 @@ impl Receiver<'_> {
     }
 }
 
-fn free_space(path: &Path) -> Option<u64> {
+pub fn free_space(path: &Path) -> Option<u64> {
     use std::os::windows::ffi::OsStrExt;
     let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
     let mut free = 0u64;

@@ -9,7 +9,10 @@ pub const DEFAULT_PORT: u16 = 47810;
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Settings {
     pub name: Option<String>,
+    /// Holds the synced projects.
     pub root: Option<PathBuf>,
+    /// Where files that others send arrive.
+    pub inbox: Option<PathBuf>,
     pub port: Option<u16>,
 }
 
@@ -83,6 +86,18 @@ impl Config {
     pub fn name(&self) -> Result<String> {
         let name = self.settings()?.name.or_else(|| std::env::var("COMPUTERNAME").ok()).unwrap_or_default();
         Ok(crate::paths::clean_pc_name(&name))
+    }
+
+    pub fn inbox(&self) -> Result<PathBuf> {
+        if let Some(p) = self.settings()?.inbox {
+            return Ok(p);
+        }
+        // Tests and extra setups keep everything in their own folder.
+        if std::env::var_os("AGENTSEND_HOME").is_some() {
+            return Ok(self.home.join("inbox"));
+        }
+        let user = std::env::var_os("USERPROFILE").ok_or_else(|| Error::new(Kind::Setup, "USERPROFILE is not set"))?;
+        Ok(PathBuf::from(user).join("Downloads").join("agentsend"))
     }
 
     pub fn port(&self) -> Result<u16> {

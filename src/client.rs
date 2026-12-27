@@ -1,7 +1,7 @@
 //! The sending side of a sync.
 
 use crate::config::Config;
-use crate::delta::{self, Piece};
+use crate::delta::{self, Piece, Sketch};
 use crate::error::{Context, Error, Kind, Result, err};
 use crate::folder::Folder;
 use crate::git::{Git, RepoState, index_entries};
@@ -34,6 +34,8 @@ pub struct Outcome {
     pub device: String,
     pub via: &'static str,
     pub scan: Scan,
+    /// The other PC had to change something.
+    pub changed: bool,
     pub bytes_sent: u64,
 }
 
@@ -121,6 +123,7 @@ pub fn sync(config: &Config, opts: &Options, warn: impl FnOnce(&Report)) -> Resu
         device: peer.name.clone(),
         via,
         scan,
+        changed: plan.changes,
         bytes_sent: conn.sent,
     };
     if opts.dry_run {
@@ -132,6 +135,7 @@ pub fn sync(config: &Config, opts: &Options, warn: impl FnOnce(&Report)) -> Resu
         state.peers.entry(peer.id.clone()).or_default().link = plan.link.clone();
         folder.save_state(&state)?;
     }
+    let by_hash = scan.files.values().map(|f| (f.hash, f)).collect();
     let sent = (|| {
         let history = our_state.as_ref().filter(|_| plan.wants_history);
         let mut blobs = HashSet::new();
@@ -149,7 +153,7 @@ pub fn sync(config: &Config, opts: &Options, warn: impl FnOnce(&Report)) -> Resu
         std::thread::scope(|threads| {
             // Git prepares the history while files are being sent.
             let pack = history.map(|s| threads.spawn(|| start_pack(&git, s, &now, &plan, &blobs)));
-            send_files(&mut conn, &folder.path, &scan, &plan)?;
+            send_files(&mut conn, &folder.path, &by_hash, &plan.need, &plan.partial, &plan.sketches, &mut |_, _| {})?;
             match pack {
                 Some(p) => send_pack(&mut conn, p.join().expect("no panic")?),
                 None => Ok(()),
@@ -169,14 +173,7 @@ pub fn sync(config: &Config, opts: &Options, warn: impl FnOnce(&Report)) -> Resu
         conn.send(&Transfer::Commit)
     })();
     if let Err(e) = sent {
-        // If they stopped first, their reason is the useful one.
-        if conn.has_incoming()
-            && let Ok(Reply::Failed(theirs)) = conn.recv()
-        {
-            return Err(there(theirs));
-        }
-        let _ = conn.send(&Transfer::Cancel(e.clone()));
-        return Err(e);
+        return Err(their_reason(&mut conn, e, there));
     }
     match conn.recv()? {
         Reply::Done(report, base) => {
@@ -267,13 +264,33 @@ fn send_pack(conn: &mut Conn, mut child: Child) -> Result<()> {
     if count > 0 { conn.queue(&Transfer::PackEnd) } else { Ok(()) }
 }
 
-fn send_files(conn: &mut Conn, root: &Path, scan: &Scan, plan: &Plan) -> Result<()> {
-    let by_hash: HashMap<Hash, &FileEntry> = scan.files.values().map(|f| (f.hash, f)).collect();
-    let files: Vec<&FileEntry> = plan
-        .need
+/// Tells the other PC that sending failed. If it stopped first, its reason is the useful one.
+pub fn their_reason(conn: &mut Conn, ours: Error, there: impl Fn(Error) -> Error) -> Error {
+    if conn.has_incoming()
+        && let Ok(Reply::Failed(theirs)) = conn.recv()
+    {
+        return there(theirs);
+    }
+    let _ = conn.send(&Transfer::Cancel(ours.clone()));
+    ours
+}
+
+/// Sends the contents that are needed. `progress` gets the bytes done and in total.
+pub fn send_files(
+    conn: &mut Conn,
+    root: &Path,
+    by_hash: &HashMap<Hash, &FileEntry>,
+    need: &[Hash],
+    partial: &[(Hash, u64)],
+    sketches: &[(Hash, Sketch)],
+    progress: &mut dyn FnMut(u64, u64),
+) -> Result<()> {
+    let files: Vec<&FileEntry> = need
         .iter()
         .map(|h| by_hash.get(h).copied().ok_or_else(|| Error::new(Kind::Rejected, "unknown content was requested")))
         .collect::<Result<_>>()?;
+    let total = files.iter().map(|f| f.size).sum();
+    let mut done = 0;
     let (small, large): (Vec<_>, Vec<_>) = files.into_iter().partition(|f| f.size <= SMALL);
     let changed = |f: &FileEntry| Error::new(Kind::Interrupted, format!("{} changed during the sync. Nothing was applied", f.path));
     let mut groups: Vec<Vec<&FileEntry>> = vec![];
@@ -302,7 +319,8 @@ fn send_files(conn: &mut Conn, root: &Path, scan: &Scan, plan: &Plan) -> Result<
                         }
                         let packed = net::pack(&all);
                         let list = group.iter().map(|f| (f.hash, f.size as u32)).collect();
-                        Ok((Transfer::Batch(list, packed.is_some()), packed.unwrap_or(all)))
+                        let size = all.len() as u64;
+                        Ok((Transfer::Batch(list, packed.is_some()), packed.unwrap_or(all), size))
                     })
                     .collect();
                 if !read.into_iter().all(|r| out.send(r).is_ok()) {
@@ -310,16 +328,18 @@ fn send_files(conn: &mut Conn, root: &Path, scan: &Scan, plan: &Plan) -> Result<
                 }
             }
         },
-        |(message, data)| {
+        |(message, data, size)| {
             conn.queue(&message)?;
             conn.data(&data)?;
+            done += size;
+            progress(done, total);
             stopped(conn)
         },
     )?;
     for f in large {
         // Continues where an interrupted sync stopped.
-        let have = plan.partial.iter().find(|(h, n)| *h == f.hash && *n < f.size).map_or(0, |(_, n)| *n);
-        let (pieces, send) = match plan.sketches.iter().find(|(h, _)| *h == f.hash) {
+        let have = partial.iter().find(|(h, n)| *h == f.hash && *n < f.size).map_or(0, |(_, n)| *n);
+        let (pieces, send) = match sketches.iter().find(|(h, _)| *h == f.hash) {
             Some((_, old)) => delta::pieces(&root.join(&f.path), have, f.size, old).map_err(|_| changed(f))?,
             None => (vec![Piece::New(f.size - have)], vec![(have, f.size - have)]),
         };
@@ -328,6 +348,8 @@ fn send_files(conn: &mut Conn, root: &Path, scan: &Scan, plan: &Plan) -> Result<
         let blocks =
             send.into_iter().flat_map(|(at, len)| (0..len).step_by(CHUNK).map(move |i| (at + i, (len - i).min(CHUNK as u64) as usize)));
         let blocks: Vec<(u64, usize)> = blocks.collect();
+        // What the other PC has counts as done.
+        done += f.size - blocks.iter().map(|(_, len)| *len as u64).sum::<u64>();
         ahead(
             |out| {
                 let read = || -> Result<()> {
@@ -345,8 +367,8 @@ fn send_files(conn: &mut Conn, root: &Path, scan: &Scan, plan: &Plan) -> Result<
                         let ready: Vec<_> = chunks
                             .into_par_iter()
                             .map(|c| match compress.then(|| net::pack(&c)).flatten() {
-                                Some(p) => (true, p),
-                                None => (false, c),
+                                Some(p) => (c.len() as u64, true, p),
+                                None => (c.len() as u64, false, c),
                             })
                             .collect();
                         if !ready.into_iter().all(|c| out.send(Ok(c)).is_ok()) {
@@ -359,7 +381,9 @@ fn send_files(conn: &mut Conn, root: &Path, scan: &Scan, plan: &Plan) -> Result<
                     let _ = out.send(Err(e));
                 }
             },
-            |(packed, data)| {
+            |(size, packed, data)| {
+                done += size;
+                progress(done, total);
                 if packed { conn.packed(&data) } else { conn.data(&data) }?;
                 stopped(conn)
             },

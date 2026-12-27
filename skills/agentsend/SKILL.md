@@ -1,15 +1,16 @@
 ---
 name: agentsend
-description: Sync or hand off the current project to another of the user's Windows PCs with the agentsend CLI. Use when asked to send, sync, mirror or continue a project on another PC, or to undo such a sync.
+description: Send files to another of the user's Windows PCs, or sync a project with it, using the agentsend CLI. Use when asked to send files or folders to another PC, to sync, mirror or continue a project there, or to undo such a sync.
 ---
 # agentsend
 
-Run commands inside the project folder and always add `--json`. The last line of output is one JSON object.
+Always add `--json`, and run `sync` and `handoff` inside the project folder. The last line of output is one JSON object.
 
 | Task | Command |
 |---|---|
-| Find the PC's name, and whether it is online | `agentsend pair --list --json` |
-| Send new and changed files | `agentsend sync <device> --json` |
+| Find the PC's name, and whether it is online | `agentsend devices --json` |
+| Send files or folders to its inbox | `agentsend send <files> <device> --json` |
+| Update the project there | `agentsend sync <device> --json` |
 | Continue the work on another PC | `agentsend handoff <device> --note "<next steps>" --json` |
 | Preview | add `--dry-run` |
 | Exact mirror | `agentsend sync <device> --overwrite --json` |
@@ -17,6 +18,7 @@ Run commands inside the project folder and always add `--json`. The last line of
 
 ## Rules
 
+- `send` never replaces anything. Report the `path` of each item in `saved`, and anything in `skipped`. Use `--include-secrets` only if the user asked for it.
 - **`--overwrite` only if the user asked for a mirror.** Run it with `--dry-run` first. If `at_risk.any` is true, show the user what would be lost there and wait for a yes. The real run does not ask.
 - `sync` and `handoff` never delete. If both PCs changed a file, both versions are kept.
 - Pairing, `receive --install` and removing a PC are the user's decisions. Tell them the command instead of running it.
