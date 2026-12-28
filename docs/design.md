@@ -1,6 +1,6 @@
 # Design
 
-agentsend sends files and folders to another PC you own, over LAN or Tailscale. It is made to be driven by scripts and AI agents, so sending never asks anything, prints JSON on request, and has clear exit codes.
+pcsend sends files and folders to another PC you own, over LAN or Tailscale. It is made to be driven by scripts and AI agents, so sending never asks anything, prints JSON on request, and has clear exit codes.
 
 ## Scope
 
@@ -17,7 +17,7 @@ Each file or folder that is named is one item:
 1. The sender connects and lists its files at the same time. Git folders and links are left out, and so are secrets inside folders.
 2. If nothing there has that name yet, small files are sent while the rest is still being read. Otherwise the sender hashes everything first, to send only what is missing.
 3. If the inbox has an identical item, under any number, nothing is sent. Files with the right content in an older version are copied instead of sent. For a changed file over 1 MB, the receiver describes the pieces of its old version, and only the changed pieces travel.
-4. Everything arrives in `<inbox>\.agentsend\staging` and is verified there with BLAKE3. The finished item is then moved into the inbox at once, so nothing half-finished is ever visible.
+4. Everything arrives in `<inbox>\.pcsend\staging` and is verified there with BLAKE3. The finished item is then moved into the inbox at once, so nothing half-finished is ever visible.
 5. A taken name gets the next free number. The move fails if the name exists, so nothing can be replaced.
 
 Small files travel in batches. Data is compressed when that helps. Both versions of a changed file are cut where their content says so, so an insertion only changes the pieces around it.
@@ -26,7 +26,7 @@ An interrupted transfer keeps what arrived, and the next one continues from ther
 
 ## The app
 
-It opens when agentsend is run without a command in a terminal, or when `send` gets files but no PC. With `--json`, or if input or output is not a terminal, it never opens.
+It opens when pcsend is run without a command in a terminal, or when `send` gets files but no PC. With `--json`, or if input or output is not a terminal, it never opens.
 
 - Slow work runs on other threads, which report with a `Msg`. Only `app.rs` changes the state, and `view.rs` only draws it.
 - Each transfer or pairing has a number, so late results of an abandoned one are ignored.
@@ -37,7 +37,7 @@ It opens when agentsend is run without a command in a terminal, or when `send` g
 ## Safety
 
 - The receiver checks every name and path. It refuses `..`, drive letters, names reserved by Windows, `.git` and its own folder.
-- It only writes inside the inbox, apart from agentsend's own settings and log.
+- It only writes inside the inbox, apart from pcsend's own settings and log.
 - Nothing that arrives is ever run.
 - Both PCs need the same message version, `VERSION` in `proto.rs`.
 
@@ -53,6 +53,7 @@ It opens when agentsend is run without a command in a terminal, or when `send` g
 | File | Responsibility |
 |---|---|
 | `cli.rs`, `main.rs` | Arguments, output, exit codes |
+| `bin/send.rs` | The short `send` command, which only starts `pcsend send` |
 | `app.rs`, `view.rs`, `picker.rs` | The app: state and keys, drawing, choosing files |
 | `look.rs` | Sizes, times, colors and the progress line |
 | `config.rs` | Settings, identity, paired PCs |

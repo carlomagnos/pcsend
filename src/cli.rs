@@ -29,7 +29,7 @@ const STYLES: clap::builder::Styles = {
 
 #[derive(Parser)]
 #[command(version, about, after_help = EXIT_CODES, styles = STYLES)]
-#[command(before_help = "Run agentsend without a command to open the app")]
+#[command(before_help = "Run pcsend without a command to open the app")]
 struct Cli {
     /// Print one JSON object instead of text
     #[arg(long, global = true)]
@@ -53,7 +53,7 @@ enum Cmd {
 }
 
 #[derive(Args)]
-#[command(override_usage = "agentsend send [OPTIONS] <FILES>... <DEVICE>")]
+#[command(override_usage = "pcsend send [OPTIONS] <FILES>... <DEVICE>")]
 struct SendArgs {
     /// Files or folders, then the name of the paired PC
     #[arg(required = true, num_args = 1.., value_names = ["FILES", "DEVICE"])]
@@ -102,7 +102,7 @@ struct PairArgs {
 
 #[derive(Args)]
 struct ReceiveArgs {
-    /// Folder for files that others send. Normally Downloads\\agentsend
+    /// Folder for files that others send. Normally Downloads\\pcsend
     #[arg(long, value_name = "FOLDER")]
     inbox: Option<PathBuf>,
     /// Port to listen on
@@ -230,7 +230,7 @@ fn list_devices(config: &Config) -> Result<Output> {
     };
     let mut text: String = peers.iter().zip(&online).map(line).collect();
     if peers.is_empty() {
-        text = "No paired PCs yet. Run `agentsend pair`".into();
+        text = "No paired PCs yet. Run `pcsend pair`".into();
     }
     output(json!({"devices": list}), text)
 }
@@ -265,7 +265,7 @@ fn run_send(config: &Config, mut a: SendArgs, json: bool) -> Result<Output> {
     let last = |a: &mut SendArgs| a.what.pop().unwrap_or_default().to_string_lossy().into_owned();
     let device = a.to.take().unwrap_or_else(|| last(&mut a));
     if a.what.is_empty() {
-        return err(Kind::Usage, "say what to send and where, for example: agentsend send photo.jpg laptop");
+        return err(Kind::Usage, "say what to send and where, for example: pcsend send photo.jpg laptop");
     }
     let mut progress = Progress::new(!json);
     let result = send::send(config, &a.what, &device, a.address.as_deref(), a.include_secrets, &mut |done, total| {
@@ -330,7 +330,7 @@ fn host(config: &Config, json: bool) -> Result<crate::config::Peer> {
             let _ = if json {
                 writeln!(out, "{}", json!({"event": "code", "code": code, "expires_seconds": 120}))
             } else {
-                let command = paint(Paint::Accent, format!("agentsend pair {code}"));
+                let command = paint(Paint::Accent, format!("pcsend pair {code}"));
                 let wait = if live { "" } else { "\nWaiting up to 2 minutes..." };
                 writeln!(out, "Code: {}\nOn the other PC, run: {command}{wait}", paint(Paint::Bold, code))
             };

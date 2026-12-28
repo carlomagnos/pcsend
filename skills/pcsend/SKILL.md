@@ -1,15 +1,15 @@
 ---
-name: agentsend
-description: Send files or folders to another of the user's Windows PCs with the agentsend CLI. Use when asked to send, copy or move something to another PC, or to check whether that PC is online.
+name: pcsend
+description: Send files or folders to another of the user's Windows PCs with the pcsend CLI. Use when asked to send, copy or move something to another PC, or to check whether that PC is online.
 ---
-# agentsend
+# pcsend
 
 Always add `--json`. The last line of output is one JSON object.
 
 | Task | Command |
 |---|---|
-| Find the PC's name, and whether it is online | `agentsend devices --json` |
-| Send files or folders to its inbox | `agentsend send <files> --to <device> --json` |
+| Find the PC's name, and whether it is online | `pcsend devices --json` |
+| Send files or folders to its inbox | `pcsend send <files> --to <device> --json` |
 
 ## Rules
 
@@ -24,7 +24,7 @@ Always add `--json`. The last line of output is one JSON object.
 ## Exit codes
 
 - **0:** done.
-- **3:** the other PC is offline. Ask the user to turn it on and check `agentsend receive --status` there.
+- **3:** the other PC is offline. Ask the user to turn it on and check `pcsend receive --status` there.
 - **7 or 8:** run the same command again. It continues where it stopped.
 - **12:** the other PC is receiving something else. Try once more, then report it.
 - **Anything else:** show the user `message`.

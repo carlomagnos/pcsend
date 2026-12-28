@@ -572,12 +572,12 @@ pub fn handle(conn: &mut Conn, config: &Config, peer: &Peer) -> Result<bool> {
 
 fn receive(conn: &mut Conn, config: &Config, peer: &Peer, req: Offer) -> Result<()> {
     if req.version != VERSION {
-        return err(Kind::Rejected, "the PCs have different agentsend versions. Update both");
+        return err(Kind::Rejected, "the PCs have different pcsend versions. Update both");
     }
     req.items.iter().try_for_each(|(name, _)| paths::check_name(name))?;
     let inbox = config.inbox()?;
     std::fs::create_dir_all(&inbox).context(format!("cannot create {}", inbox.display()))?;
-    let data = inbox.join(".agentsend");
+    let data = inbox.join(".pcsend");
     // Transfers to one inbox take turns.
     let start = Instant::now();
     let _lock = loop {

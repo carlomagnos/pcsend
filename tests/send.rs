@@ -4,7 +4,7 @@ use serde_json::Value;
 
 fn names(pc: &Pc) -> Vec<String> {
     let mut all: Vec<String> = std::fs::read_dir(pc.inbox()).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
-    all.retain(|n| n != ".agentsend");
+    all.retain(|n| n != ".pcsend");
     all.sort();
     all
 }
@@ -100,7 +100,7 @@ fn interrupted_send_continues() {
     let content = noise(2, SIZE);
     a.write("big.bin", &content);
     let mut child = a.command(&a.root(), &["send", "big.bin", "laptop"]).stderr(std::process::Stdio::null()).spawn().unwrap();
-    let staging = b.inbox().join(".agentsend/staging");
+    let staging = b.inbox().join(".pcsend/staging");
     let size =
         || -> u64 { std::fs::read_dir(&staging).into_iter().flatten().flatten().map(|e| e.path().metadata().map_or(0, |m| m.len())).sum() };
     while size() < 20_000_000 {
@@ -164,13 +164,13 @@ fn stopping_in_the_last_step_keeps_what_arrived() {
     let content = noise(5, 3_000_000);
     a.write("dir/large.bin", &content);
     // What is left if the PC loses power while a folder is being put together.
-    let left = b.inbox().join(".agentsend/staging/tree/item-0011223344556677");
+    let left = b.inbox().join(".pcsend/staging/tree/item-0011223344556677");
     std::fs::create_dir_all(&left).unwrap();
     std::fs::write(left.join("large.bin"), &content).unwrap();
     let v = a.send(&["dir", "laptop"]).ok();
     assert!(v["bytes_sent"].as_u64().unwrap() < 5000, "{v}");
     assert!(std::fs::read(b.inbox().join("dir/large.bin")).unwrap() == content);
-    assert!(!b.inbox().join(".agentsend/staging").exists());
+    assert!(!b.inbox().join(".pcsend/staging").exists());
 }
 
 #[test]
@@ -179,9 +179,9 @@ fn explorer_menu_sends_files() {
     let menu = a.dir.path().join("SendTo");
     std::fs::create_dir_all(&menu).unwrap();
     std::fs::write(menu.join("Mail.lnk"), "someone else's").unwrap();
-    std::fs::write(menu.join("old-pc (agentsend).lnk"), "no longer paired").unwrap();
+    std::fs::write(menu.join("old-pc (pcsend).lnk"), "no longer paired").unwrap();
     let run = |args: &[&str]| {
-        let out = a.command(a.dir.path(), args).env("AGENTSEND_SENDTO", &menu).output().unwrap();
+        let out = a.command(a.dir.path(), args).env("PCSEND_SENDTO", &menu).output().unwrap();
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     };
     let list = || -> Vec<String> {
@@ -190,15 +190,15 @@ fn explorer_menu_sends_files() {
         l
     };
     run(&["menu"]);
-    assert_eq!(list(), ["Mail.lnk", "laptop (agentsend).lnk"]);
+    assert_eq!(list(), ["Mail.lnk", "laptop (pcsend).lnk"]);
 
     // Explorer starts the shortcut's program with its arguments, then the files.
-    let link = menu.join("laptop (agentsend).lnk");
+    let link = menu.join("laptop (pcsend).lnk");
     let script = "$l = (New-Object -ComObject WScript.Shell).CreateShortcut($env:LINK); $l.TargetPath; $l.Arguments";
     let out = std::process::Command::new("powershell.exe").args(["-NoProfile", "-Command", script]).env("LINK", &link).output().unwrap();
     let text = String::from_utf8(out.stdout).unwrap();
     let (target, args) = text.trim().split_once("\r\n").unwrap();
-    assert_eq!(std::fs::canonicalize(target).unwrap(), std::fs::canonicalize(env!("CARGO_BIN_EXE_agentsend")).unwrap());
+    assert_eq!(std::fs::canonicalize(target).unwrap(), std::fs::canonicalize(env!("CARGO_BIN_EXE_pcsend")).unwrap());
     a.write("50% off & more.txt", "1");
     a.write("other.txt", "2");
     let files = [a.at("50% off & more.txt"), a.at("other.txt")];
@@ -240,7 +240,7 @@ fn interrupted_folder_of_small_files_continues() {
         a.write(&format!("many/d{}/f{i}.txt", i % 30), format!("file {i}"));
     }
     let mut child = a.command(&a.root(), &["send", "many", "laptop"]).stderr(std::process::Stdio::null()).spawn().unwrap();
-    let tree = b.inbox().join(".agentsend/staging/tree");
+    let tree = b.inbox().join(".pcsend/staging/tree");
     let stored = || std::fs::read_dir(&tree).into_iter().flatten().flatten().map(|e| files(&e.path()).len()).sum::<usize>();
     while stored() < 200 {
         assert!(child.try_wait().unwrap().is_none(), "finished too soon");
@@ -253,4 +253,24 @@ fn interrupted_folder_of_small_files_continues() {
     a.send(&["many", "laptop"]).ok();
     assert_eq!(files(&b.inbox().join("many")), files(&a.at("many")));
     assert_eq!(names(&b), ["many"]);
+}
+
+#[test]
+fn the_short_command_does_the_same() {
+    let (a, b) = two();
+    a.write("photo.jpg", "x");
+    let short = |args: &[&str]| {
+        let mut c = std::process::Command::new(env!("CARGO_BIN_EXE_send"));
+        c.args(args).current_dir(a.root());
+        for (key, value) in a.command(&a.root(), &[]).get_envs() {
+            c.env(key, value.unwrap());
+        }
+        c.output().unwrap()
+    };
+    let out = short(&["photo.jpg", &b.name, "--json"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(text(&b, "photo.jpg"), "x");
+    // Exit codes come through. Without files, it is the same as only pcsend.
+    assert_eq!(short(&["photo.jpg", "nobody", "--json"]).status.code(), Some(4));
+    assert!(String::from_utf8_lossy(&short(&[]).stderr).contains("Usage: pcsend"));
 }

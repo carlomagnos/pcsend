@@ -12,8 +12,8 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
-pub const RECEIVE_SERVICE: &str = "_agentsend._tcp.local.";
-pub const PAIR_SERVICE: &str = "_agentsend-pair._tcp.local.";
+pub const RECEIVE_SERVICE: &str = "_pcsend._tcp.local.";
+pub const PAIR_SERVICE: &str = "_pcsend-pair._tcp.local.";
 const MAX_FRAME: usize = 512 << 20;
 /// Messages longer than this are compressed.
 const PACK_ABOVE: usize = 4 << 10;
@@ -82,7 +82,7 @@ macro_rules! finish_handshake {
         let cert = tls.peer_certificates().and_then(|c| c.first());
         let peer_fingerprint = fingerprint(cert.ok_or_else(|| Error::new(Kind::NotPaired, "no certificate"))?);
         let binding = tls
-            .export_keying_material([0u8; 32], b"agentsend session", None)
+            .export_keying_material([0u8; 32], b"pcsend session", None)
             .map_err(|e| Error::new(Kind::Internal, format!("cannot bind session: {e}")))?;
         let copy = sock.try_clone().map_err(lost)?;
         tls.set_buffer_limit(Some(1 << 20));
@@ -105,7 +105,7 @@ impl Conn {
     pub fn connect(addr: SocketAddr, config: Arc<ClientConfig>, timeout: Duration) -> Result<Conn> {
         let sock = TcpStream::connect_timeout(&addr, timeout).map_err(|e| Error::new(Kind::DeviceOffline, format!("{addr}: {e}")))?;
         tune(&sock).map_err(lost)?;
-        let name = ServerName::try_from("agentsend").expect("valid name");
+        let name = ServerName::try_from("pcsend").expect("valid name");
         let tls = ClientConnection::new(config, name).map_err(|e| Error::new(Kind::Internal, e.to_string()))?;
         finish_handshake!(tls, sock)
     }
@@ -311,7 +311,7 @@ pub fn main_addresses() -> Vec<Ipv4Addr> {
 }
 
 pub fn no_discovery() -> bool {
-    std::env::var_os("AGENTSEND_NO_DISCOVERY").is_some()
+    std::env::var_os("PCSEND_NO_DISCOVERY").is_some()
 }
 
 fn mdns() -> Option<ServiceDaemon> {
@@ -346,7 +346,7 @@ pub fn announce(service: &str, id: &str, name: &str, port: u16) -> Announcement 
     if let Some(d) = &daemon {
         let ips: Vec<IpAddr> = local_addresses().into_iter().filter(|i| !is_tailscale(*i)).map(IpAddr::V4).collect();
         let short = &id[..16.min(id.len())];
-        let host = format!("agentsend-{short}.local.");
+        let host = format!("pcsend-{short}.local.");
         let props = [("id", id), ("name", name)];
         if let Ok(info) = ServiceInfo::new(service, short, &host, &ips[..], port, &props[..]) {
             // Follows address changes, such as after switching networks.
@@ -471,7 +471,7 @@ pub fn dial(config: &Config, id: &Identity, peer: &Peer, address: Option<&str>) 
             Some(p) => Err(p),
             None => err(
                 Kind::DeviceOffline,
-                format!("{} did not answer. Is `agentsend receive` running there, and does its firewall allow it?", peer.name),
+                format!("{} did not answer. Is `pcsend receive` running there, and does its firewall allow it?", peer.name),
             ),
         },
     }
@@ -479,7 +479,7 @@ pub fn dial(config: &Config, id: &Identity, peer: &Peer, address: Option<&str>) 
 
 pub fn listen(port: u16) -> Result<std::net::TcpListener> {
     // Tests stay inside this PC, so no firewall has a reason to ask about them.
-    let on = if std::env::var_os("AGENTSEND_LOCAL_ONLY").is_some() { "127.0.0.1" } else { "0.0.0.0" };
+    let on = if std::env::var_os("PCSEND_LOCAL_ONLY").is_some() { "127.0.0.1" } else { "0.0.0.0" };
     std::net::TcpListener::bind((on, port)).map_err(|e| Error::new(Kind::Setup, format!("cannot listen on port {port}: {e}")))
 }
 

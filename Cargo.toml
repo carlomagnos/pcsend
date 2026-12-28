@@ -1,12 +1,13 @@
 [package]
-name = "agentsend"
-version = "0.2.0"
+name = "pcsend"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.89"
 description = "Send files and folders between your Windows PCs, over your local network or Tailscale"
 license = "MIT"
-repository = "https://github.com/carlomagnos/agentsend"
+repository = "https://github.com/carlomagnos/pcsend"
 readme = "README.md"
+default-run = "pcsend"
 keywords = ["file-transfer", "lan", "send", "tailscale", "cli"]
 categories = ["command-line-utilities"]
 

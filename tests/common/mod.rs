@@ -63,7 +63,7 @@ impl Ran {
 
 impl Pc {
     pub fn new(name: &str) -> Pc {
-        let dir = tempfile::Builder::new().prefix("agentsend-test-").tempdir().unwrap();
+        let dir = tempfile::Builder::new().prefix("pcsend-test-").tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("files")).unwrap();
         let pc = Pc { name: name.into(), dir, port: next_port(), receiver: None };
         std::fs::create_dir_all(pc.home()).unwrap();
@@ -91,12 +91,12 @@ impl Pc {
     }
 
     pub fn command(&self, cwd: &Path, args: &[&str]) -> Command {
-        let mut c = Command::new(env!("CARGO_BIN_EXE_agentsend"));
+        let mut c = Command::new(env!("CARGO_BIN_EXE_pcsend"));
         c.args(args)
             .current_dir(cwd)
-            .env("AGENTSEND_HOME", self.home())
-            .env("AGENTSEND_NO_DISCOVERY", "1")
-            .env("AGENTSEND_LOCAL_ONLY", "1")
+            .env("PCSEND_HOME", self.home())
+            .env("PCSEND_NO_DISCOVERY", "1")
+            .env("PCSEND_LOCAL_ONLY", "1")
             .stdin(Stdio::null());
         c
     }
@@ -164,8 +164,8 @@ impl Drop for Pc {
 pub fn show_code(pc: &Pc, pair_port: u16, seconds: &str) -> (Child, String) {
     let mut child = pc
         .command(pc.dir.path(), &["pair", "--json"])
-        .env("AGENTSEND_PAIR_PORT", pair_port.to_string())
-        .env("AGENTSEND_PAIR_SECONDS", seconds)
+        .env("PCSEND_PAIR_PORT", pair_port.to_string())
+        .env("PCSEND_PAIR_SECONDS", seconds)
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
@@ -199,12 +199,12 @@ pub fn noise(seed: u64, len: usize) -> Vec<u8> {
     .collect()
 }
 
-/// Every file with its content and time, except agentsend's own.
+/// Every file with its content and time, except pcsend's own.
 pub fn files(root: &Path) -> std::collections::BTreeMap<String, (std::time::SystemTime, Vec<u8>)> {
     fn add(root: &Path, dir: &Path, out: &mut std::collections::BTreeMap<String, (std::time::SystemTime, Vec<u8>)>) {
         for e in std::fs::read_dir(dir).unwrap().flatten() {
             let p = e.path();
-            if e.file_name() == ".agentsend" {
+            if e.file_name() == ".pcsend" {
                 continue;
             }
             if p.is_dir() {

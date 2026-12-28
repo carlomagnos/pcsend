@@ -39,11 +39,11 @@ enum Verdict {
 }
 
 fn port() -> u16 {
-    std::env::var("AGENTSEND_PAIR_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(47811)
+    std::env::var("PCSEND_PAIR_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(47811)
 }
 
 fn lifetime() -> Duration {
-    let secs = std::env::var("AGENTSEND_PAIR_SECONDS").ok().and_then(|p| p.parse().ok());
+    let secs = std::env::var("PCSEND_PAIR_SECONDS").ok().and_then(|p| p.parse().ok());
     Duration::from_secs(secs.unwrap_or(120).min(120))
 }
 
@@ -54,7 +54,7 @@ pub fn new_code() -> String {
 }
 
 fn mac(key: &[u8], role: &str, binding: &[u8; 32]) -> blake3::Hash {
-    let key = blake3::derive_key("agentsend 2026 pairing confirmation v1", key);
+    let key = blake3::derive_key("pcsend 2026 pairing confirmation v1", key);
     let mut h = blake3::Hasher::new_keyed(&key);
     h.update(role.as_bytes()).update(binding);
     h.finalize()
@@ -155,7 +155,7 @@ pub fn host(config: &Config, show: impl FnOnce(&str), mut wait: impl FnMut(Durat
             Err(_) => {}
         }
         if wrong.load(Ordering::SeqCst) >= MAX_ATTEMPTS {
-            return err(Kind::Pairing, "3 wrong codes were entered. Run `agentsend pair` again for a new code");
+            return err(Kind::Pairing, "3 wrong codes were entered. Run `pcsend pair` again for a new code");
         }
     }
     err(Kind::Pairing, "nobody entered the code in time")
@@ -198,10 +198,7 @@ pub fn join(config: &Config, code: &str, address: Option<&str>, with: Option<&st
         return err(Kind::Pairing, format!("several PCs are pairing: {}. Choose one with --with <name>", names.join(", ")));
     }
     let Some((_, mut conn)) = hosts.pop() else {
-        return err(
-            Kind::DeviceOffline,
-            "no PC is showing a code. Run `agentsend pair` there first, or give its address with --address <ip>",
-        );
+        return err(Kind::DeviceOffline, "no PC is showing a code. Run `pcsend pair` there first, or give its address with --address <ip>");
     };
     let (state, mine) = Spake2::<Ed25519Group>::start_a(
         &Password::new(&code),

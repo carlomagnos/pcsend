@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 const NO_WINDOW: u32 = 0x0800_0000;
 const NEW_GROUP: u32 = 0x0000_0200;
 const BREAKAWAY: u32 = 0x0100_0000;
-const TASK: &str = "agentsend";
+const TASK: &str = "pcsend";
 const MAX_CONNECTIONS: usize = 16;
 
 /// A command that never opens a console window.
@@ -63,7 +63,7 @@ pub fn serve(config: &Config) -> Result<()> {
     match lock.try_lock() {
         Ok(()) => {}
         Err(std::fs::TryLockError::Error(e)) => return Err(e).context("cannot lock the receiver"),
-        Err(std::fs::TryLockError::WouldBlock) => return err(Kind::Busy, "agentsend is already receiving"),
+        Err(std::fs::TryLockError::WouldBlock) => return err(Kind::Busy, "pcsend is already receiving"),
     }
     let id = config.identity()?;
     let port = config.port()?;
@@ -138,7 +138,7 @@ pub fn start(config: &Config) -> Result<Running> {
         // SAFETY: only clears a flag on this process's own standard handles.
         unsafe { windows_sys::Win32::Foundation::SetHandleInformation(h as _, 1, 0) };
     }
-    let exe = std::env::current_exe().context("cannot find agentsend.exe")?;
+    let exe = std::env::current_exe().context("cannot find pcsend.exe")?;
     let spawn = |flags: u32| {
         let output = |name| File::create(config.home.join(name));
         Command::new(&exe)
@@ -196,12 +196,12 @@ pub fn warnings() -> Vec<String> {
     }
     let exe = std::env::current_exe().unwrap_or_default().display().to_string().replace('\'', "''");
     let rule = format!(
-        "$r = Get-NetFirewallRule -DisplayName 'agentsend*' -ErrorAction SilentlyContinue; if (-not $r) {{ 'none' }} \
+        "$r = Get-NetFirewallRule -DisplayName 'pcsend*' -ErrorAction SilentlyContinue; if (-not $r) {{ 'none' }} \
          elseif (($r | Get-NetFirewallApplicationFilter).Program -notcontains '{exe}') {{ 'moved' }} else {{ 'ok' }}"
     );
     match powershell(&rule).as_deref() {
-        Some("none") => list.push("Windows Firewall has no rule for agentsend yet. Run `agentsend receive --install` once".into()),
-        Some("moved") => list.push("agentsend.exe has moved since it was installed. Run `agentsend receive --install` again".into()),
+        Some("none") => list.push("Windows Firewall has no rule for pcsend yet. Run `pcsend receive --install` once".into()),
+        Some("moved") => list.push("pcsend.exe has moved since it was installed. Run `pcsend receive --install` again".into()),
         _ => {}
     }
     let public = "(Get-NetConnectionProfile | Where-Object { $_.NetworkCategory -eq 'Public' -and $_.InterfaceAlias -notmatch 'vEthernet|Tailscale' }).InterfaceAlias -join ', '";
@@ -222,7 +222,7 @@ fn elevate(arg: &str) -> Result<()> {
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::Threading::{GetExitCodeProcess, INFINITE, WaitForSingleObject};
     use windows_sys::Win32::UI::Shell::{SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW};
-    let exe = std::env::current_exe().context("cannot find agentsend.exe")?;
+    let exe = std::env::current_exe().context("cannot find pcsend.exe")?;
     let user = format!("{}\\{}", std::env::var("USERDOMAIN").unwrap_or_default(), std::env::var("USERNAME").unwrap_or_default());
     let (verb, file, args) = (wide("runas"), wide(&exe.display().to_string()), wide(&format!("receive {arg} --user \"{user}\"")));
     // SAFETY: the structure is zeroed as documented, and all strings outlive the call.
@@ -260,21 +260,21 @@ fn netsh(args: &[&str]) -> bool {
 }
 
 fn clear_rules(exe: &str) {
-    netsh(&["delete", "rule", "name=agentsend LAN"]);
-    netsh(&["delete", "rule", "name=agentsend Tailscale"]);
+    netsh(&["delete", "rule", "name=pcsend LAN"]);
+    netsh(&["delete", "rule", "name=pcsend Tailscale"]);
     // Also removes a blocking rule that Windows adds if its dialog was dismissed.
     netsh(&["delete", "rule", "name=all", "dir=in", &format!("program={exe}")]);
 }
 
 pub fn install_as_admin(user: &str) -> Result<()> {
-    let exe = std::env::current_exe().context("cannot find agentsend.exe")?.display().to_string();
+    let exe = std::env::current_exe().context("cannot find pcsend.exe")?.display().to_string();
     clear_rules(&exe);
     let program = format!("program={exe}");
     let rule = |name: &str, from: &str, profile: &str| {
         netsh(&["add", "rule", name, "dir=in", "action=allow", &program, "enable=yes", from, profile])
     };
-    if !rule("name=agentsend LAN", "remoteip=localsubnet", "profile=private,domain")
-        || !rule("name=agentsend Tailscale", "remoteip=100.64.0.0/10", "profile=any")
+    if !rule("name=pcsend LAN", "remoteip=localsubnet", "profile=private,domain")
+        || !rule("name=pcsend Tailscale", "remoteip=100.64.0.0/10", "profile=any")
     {
         return err(Kind::Setup, "cannot add the firewall rule");
     }
@@ -294,7 +294,7 @@ pub fn install_as_admin(user: &str) -> Result<()> {
         user = xml(user),
         exe = xml(&exe),
     );
-    let file = std::env::temp_dir().join(format!("agentsend-{}.xml", crate::config::random_hex(8)));
+    let file = std::env::temp_dir().join(format!("pcsend-{}.xml", crate::config::random_hex(8)));
     let bytes: Vec<u8> = [0xFEFF].into_iter().chain(task.encode_utf16()).flat_map(u16::to_le_bytes).collect();
     std::fs::write(&file, bytes).context("cannot write the login task")?;
     let ok = schtasks(&["/create", "/f", "/tn", TASK, "/xml", &file.display().to_string()]);
@@ -307,7 +307,7 @@ fn schtasks(args: &[&str]) -> bool {
 }
 
 pub fn uninstall_as_admin() -> Result<()> {
-    clear_rules(&std::env::current_exe().context("cannot find agentsend.exe")?.display().to_string());
+    clear_rules(&std::env::current_exe().context("cannot find pcsend.exe")?.display().to_string());
     schtasks(&["/delete", "/f", "/tn", TASK]);
     Ok(())
 }

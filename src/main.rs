@@ -1,5 +1,5 @@
 #[cfg(not(windows))]
-compile_error!("agentsend v1 only supports Windows");
+compile_error!("pcsend v1 only supports Windows");
 
 mod app;
 mod cli;

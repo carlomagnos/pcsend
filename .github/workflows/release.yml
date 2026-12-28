@@ -31,13 +31,13 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory dist | Out-Null
-          $zip = "agentsend-windows-x64.zip"
-          Compress-Archive target/release/agentsend.exe, README.md, LICENSE "dist/$zip"
+          $zip = "pcsend-windows-x64.zip"
+          Compress-Archive target/release/pcsend.exe, target/release/send.exe, README.md, LICENSE "dist/$zip"
           $hash = (Get-FileHash "dist/$zip" -Algorithm SHA256).Hash.ToLower()
           "$hash  $zip" | Set-Content "dist/$zip.sha256"
       - uses: actions/upload-artifact@v7
         with:
-          name: agentsend-windows-x64
+          name: pcsend-windows-x64
           path: dist/
       - name: Create a draft release
         if: github.ref_type == 'tag'

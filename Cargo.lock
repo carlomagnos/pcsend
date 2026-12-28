@@ -3,30 +3,6 @@
 version = 4
 
 [[package]]
-name = "agentsend"
-version = "0.2.0"
-dependencies = [
- "blake3",
- "clap",
- "getrandom 0.4.4",
- "if-addrs 0.16.0",
- "mdns-sd",
- "postcard",
- "ratatui",
- "rayon",
- "rcgen",
- "rustls",
- "serde",
- "serde_json",
- "socket2",
- "spake2",
- "tempfile",
- "unicode-width",
- "windows-sys 0.101.0",
- "zstd",
-]
-
-[[package]]
 name = "allocator-api2"
 version = "0.2.22"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -997,6 +973,30 @@ dependencies = [
  "redox_syscall",
  "smallvec",
  "windows-link 0.2.1",
+]
+
+[[package]]
+name = "pcsend"
+version = "0.3.0"
+dependencies = [
+ "blake3",
+ "clap",
+ "getrandom 0.4.4",
+ "if-addrs 0.16.0",
+ "mdns-sd",
+ "postcard",
+ "ratatui",
+ "rayon",
+ "rcgen",
+ "rustls",
+ "serde",
+ "serde_json",
+ "socket2",
+ "spake2",
+ "tempfile",
+ "unicode-width",
+ "windows-sys 0.101.0",
+ "zstd",
 ]
 
 [[package]]

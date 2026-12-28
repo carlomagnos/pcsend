@@ -147,7 +147,7 @@ pub fn draw(f: &mut Frame, app: &App) {
         Screen::Settings { row, busy } => settings(app, *row, *busy, width),
     };
     let line = |n: u16| Rect { y: area.y + n, height: 1, ..area };
-    f.render_widget(sides("agentsend".fg(ACCENT).bold(), "", DIM, vec![dim(app.name.clone())], width), line(0));
+    f.render_widget(sides("pcsend".fg(ACCENT).bold(), "", DIM, vec![dim(app.name.clone())], width), line(0));
     f.render_widget(Paragraph::new(body), Rect { y: area.y + 2, height: room as u16, ..area });
     if let Some((tone, text, _)) = &app.notice {
         let color = match tone {
@@ -182,7 +182,7 @@ fn home(app: &App, width: usize, room: usize) -> (Lines, Keys) {
         t.push(title(cut(&format!("Send {} to", what(&app.files)), width)));
     } else if app.pcs.is_empty() {
         t.push(title("Welcome"));
-        t.extend(wrapped("Open agentsend on your other PC too, then pair them once. After that you can send files both ways.", width, DIM));
+        t.extend(wrapped("Open pcsend on your other PC too, then pair them once. After that you can send files both ways.", width, DIM));
     } else {
         t.push(title("Your PCs"));
     }
@@ -385,7 +385,7 @@ fn failed(to: &str, files: &[PathBuf], e: &Error, width: usize) -> (Lines, Keys)
     let help: &[&str] = match e.kind {
         Kind::DeviceOffline => &[
             "Is it on, and on the same network or Tailscale?",
-            "Open agentsend there. It should say Ready to receive.",
+            "Open pcsend there. It should say Ready to receive.",
             "If it does and this still fails, open its settings and set up the firewall.",
         ],
         Kind::Interrupted | Kind::Checksum => &["What arrived is kept. Try again to continue from there."],
@@ -449,7 +449,7 @@ fn show_code(app: &App, code: Option<&str>, left: Duration, width: usize) -> (Li
     }
     let secs = left.as_secs();
     t.extend([Line::default(), Line::from(format!("Waiting for the other PC   {}:{:02}", secs / 60, secs % 60)), Line::default()]);
-    t.extend(wrapped("There, open agentsend and choose Pair, then Enter the code.", width, DIM));
+    t.extend(wrapped("There, open pcsend and choose Pair, then Enter the code.", width, DIM));
     let ips: Vec<String> = crate::net::main_addresses().iter().map(ToString::to_string).collect();
     if !ips.is_empty() {
         t.extend(wrapped(&format!("If it does not find this PC, it can use the address {}", ips.join(" or ")), width, DIM));
@@ -480,7 +480,7 @@ fn enter_code(app: &App, e: &Enter, width: usize) -> (Lines, Keys) {
     } else if let Some(p) = &e.problem {
         t.extend(wrapped(p, width, Style::new().fg(Color::Red)));
     } else {
-        t.extend(wrapped("On the other PC, open agentsend, choose Pair, then Show a code.", width, DIM));
+        t.extend(wrapped("On the other PC, open pcsend, choose Pair, then Show a code.", width, DIM));
     }
     let tab = if e.at_address { "back to the code" } else { "use an IP address" };
     (t, if e.busy { keys(&[("Esc", "cancel")]) } else { keys(&[("Tab", tab), ("Esc", "cancel")]) })
@@ -526,7 +526,7 @@ fn settings(app: &App, row: usize, busy: Option<&'static str>, width: usize) -> 
 /// Warnings name a command. Here the same thing is a row in the list.
 fn for_app(warning: &str) -> String {
     let here = "Choose Firewall and start at login above";
-    warning.replace("Run `agentsend receive --install` once", here).replace("Run `agentsend receive --install` again", here)
+    warning.replace("Run `pcsend receive --install` once", here).replace("Run `pcsend receive --install` again", here)
 }
 
 #[cfg(test)]
@@ -547,7 +547,7 @@ mod tests {
         }
         let mut app = App::new(config, vec![], std::sync::mpsc::channel().0).unwrap();
         app.name = "desktop".into();
-        app.inbox = PathBuf::from(r"C:\Users\someone\Downloads\agentsend");
+        app.inbox = PathBuf::from(r"C:\Users\someone\Downloads\pcsend");
         app.message(Msg::Online("1".into(), Online::Yes("lan")));
         app.message(Msg::Online("2".into(), Online::No));
         app.receiving = Some(true);
@@ -666,7 +666,7 @@ mod tests {
             }
         }
         // For looking at them: set this to a file.
-        if let Some(to) = std::env::var_os("AGENTSEND_TEST_SCREENS") {
+        if let Some(to) = std::env::var_os("PCSEND_TEST_SCREENS") {
             std::fs::write(to, book).unwrap();
         }
     }

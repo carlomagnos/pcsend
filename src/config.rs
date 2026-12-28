@@ -51,10 +51,10 @@ pub fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
 
 impl Config {
     pub fn open() -> Result<Self> {
-        let home = match std::env::var_os("AGENTSEND_HOME") {
+        let home = match std::env::var_os("PCSEND_HOME") {
             Some(h) => PathBuf::from(h),
             None => PathBuf::from(std::env::var_os("USERPROFILE").ok_or_else(|| Error::new(Kind::Setup, "USERPROFILE is not set"))?)
-                .join(".agentsend"),
+                .join(".pcsend"),
         };
         std::fs::create_dir_all(&home).context(format!("cannot create {}", home.display()))?;
         Ok(Config { home })
@@ -92,11 +92,11 @@ impl Config {
             return Ok(p);
         }
         // Tests and extra setups keep everything in their own folder.
-        if std::env::var_os("AGENTSEND_HOME").is_some() {
+        if std::env::var_os("PCSEND_HOME").is_some() {
             return Ok(self.home.join("inbox"));
         }
         let user = std::env::var_os("USERPROFILE").ok_or_else(|| Error::new(Kind::Setup, "USERPROFILE is not set"))?;
-        Ok(PathBuf::from(user).join("Downloads").join("agentsend"))
+        Ok(PathBuf::from(user).join("Downloads").join("pcsend"))
     }
 
     pub fn port(&self) -> Result<u16> {
@@ -173,7 +173,7 @@ impl Config {
         if !key_path.exists() {
             let fail = |e: rcgen::Error| Error::new(Kind::Internal, format!("cannot create key: {e}"));
             let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).map_err(fail)?;
-            let cert = rcgen::CertificateParams::new(vec!["agentsend".to_string()]).and_then(|p| p.self_signed(&key)).map_err(fail)?;
+            let cert = rcgen::CertificateParams::new(vec!["pcsend".to_string()]).and_then(|p| p.self_signed(&key)).map_err(fail)?;
             write_atomic(&cert_path, cert.der())?;
             write_atomic(&key_path, &dpapi(&key.serialize_der(), true)?)?;
         }

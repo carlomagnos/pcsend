@@ -1,4 +1,4 @@
-//! The full-screen app that opens when agentsend is run without a command.
+//! The full-screen app that opens when pcsend is run without a command.
 //!
 //! Slow work runs on other threads, which report back with a `Msg`. Only this
 //! file changes what is shown, and `view.rs` draws it.
@@ -130,7 +130,7 @@ pub struct App {
 fn arrivals(inbox: &Path) -> Vec<Arrival> {
     let one = |e: std::fs::DirEntry| {
         let m = e.metadata().ok()?;
-        let name = e.file_name().into_string().ok().filter(|n| n != ".agentsend" && n != "desktop.ini")?;
+        let name = e.file_name().into_string().ok().filter(|n| n != ".pcsend" && n != "desktop.ini")?;
         // The change time is the one it had on the other PC.
         Some(Arrival { name, folder: m.is_dir(), size: m.len(), when: m.created().ok()? })
     };
@@ -144,7 +144,7 @@ fn look_around(config: &Config) -> Result<Local> {
     Ok(Local {
         peers: config.peers()?,
         receiving: service::running(config)?.is_some(),
-        arriving: staging::arriving(&inbox.join(".agentsend")),
+        arriving: staging::arriving(&inbox.join(".pcsend")),
         arrivals: arrivals(&inbox),
     })
 }

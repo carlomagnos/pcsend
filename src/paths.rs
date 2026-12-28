@@ -28,7 +28,7 @@ pub fn check_name(name: &str) -> Result<()> {
     let lower = name.to_lowercase();
     let short = |p: &str| lower.strip_prefix(p).is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()));
     // The second form is the short 8.3 name Windows gives these folders.
-    if lower == ".git" || lower == ".agentsend" || short("git~") || short("agents~") {
+    if lower == ".git" || lower == ".pcsend" || short("git~") || short("pcsend~") {
         return bad("internal folder");
     }
     Ok(())
@@ -107,8 +107,8 @@ mod tests {
             ".git/config",
             "x/.GIT/hooks/a",
             "GIT~1/config",
-            ".agentsend/x",
-            "AGENTS~1/x",
+            ".pcsend/x",
+            "PCSEND~1/x",
             "a\nb",
             "a\0b",
             "a?b",
