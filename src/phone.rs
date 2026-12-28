@@ -21,6 +21,7 @@ use std::time::{Duration, Instant};
 
 const PAGE: &str = include_str!("../phone/page.html");
 const SCRIPT: &str = include_str!("../phone/page.js");
+const ICON: &[u8] = include_bytes!("../assets/phone.png");
 /// Made from `phone/src` with `phone/build.ps1`.
 const WASM: &[u8] = include_bytes!("../phone/page.wasm");
 
@@ -30,7 +31,7 @@ const MAX_CONNECTIONS: usize = 48;
 const MAX_PHONES: usize = 16;
 const HEADERS: &str = "Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\n\
     Content-Security-Policy: default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'unsafe-inline'; connect-src 'self'; \
-    img-src blob:; media-src blob:; frame-ancestors 'none'; base-uri 'none'; form-action 'none'\r\n";
+    img-src 'self' blob:; media-src blob:; frame-ancestors 'none'; base-uri 'none'; form-action 'none'\r\n";
 
 type Id = [u8; SESSION];
 /// Status and message for the page. It asks for a new code after 401.
@@ -477,6 +478,10 @@ impl Server {
                     Ok(SCRIPT.into())
                 }
                 ("GET", "/page.wasm") => Ok(WASM.into()),
+                ("GET", "/icon.png") => {
+                    kind = "image/png";
+                    Ok(ICON.into())
+                }
                 ("POST", "/pair") => self.pair(&body),
                 ("POST", "/proof") => self.proof(&body, &header("user-agent").unwrap_or_default()),
                 ("POST", "/message") => self.message(body),

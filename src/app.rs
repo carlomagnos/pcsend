@@ -784,7 +784,13 @@ pub fn run(config: Config, files: Vec<PathBuf>) -> Result<()> {
     app.door = Some(door);
     app.deaf = receiver.as_ref().err().map(|e| e.message.clone());
     app.check_setup();
-    app.spawn(|config, _| old::clean(config));
+    app.spawn(|config, _| {
+        old::clean(config);
+        // An entry from an older version gets what is new in this one, such as the icon.
+        if menu::is_on() {
+            let _ = menu::add();
+        }
+    });
     app.spawn(|config, tx| {
         while look_around(config).is_ok_and(|l| tx.send(Msg::Local(l)).is_ok()) {
             std::thread::sleep(Duration::from_secs(1));

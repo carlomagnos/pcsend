@@ -1,3 +1,5 @@
+<img src="assets/logo.svg" alt="" width="64">
+
 # pcsend
 
 Send files between your phone and your PC, and between your Windows PCs, over your local network or Tailscale. No cloud, no account, no size limit.

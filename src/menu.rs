@@ -58,8 +58,10 @@ pub fn is_on() -> bool {
 
 pub fn add() -> Result<()> {
     let command = command()?;
+    let icon = std::env::current_exe().context("cannot find pcsend.exe")?.display().to_string();
     for key in keys() {
         set(&key, "", TEXT)?;
+        set(&key, "Icon", &icon)?;
         // Otherwise Explorer hides it when more than 15 files are selected.
         set(&key, "MultiSelectModel", "Player")?;
         set(&format!(r"{key}\command"), "", &command)?;

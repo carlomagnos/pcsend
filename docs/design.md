@@ -97,6 +97,7 @@ It opens when pcsend is run without a command in a terminal, or when `send` gets
 | `delta.rs` | Finds the changed pieces of large files |
 | `files.rs`, `paths.rs` | Reading and hashing, safe paths, names that look like secrets |
 | `menu.rs` | Send with pcsend in Explorer |
+| `build.rs`, `assets/` | The logo and program icons. `assets/icon.py` draws them |
 | `door.rs` | Lets commands use the open app |
 | `service.rs` | Receiving while pcsend is open, the firewall rule |
 | `old.rs` | Removes what older versions left |
