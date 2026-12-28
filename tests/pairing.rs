@@ -40,24 +40,26 @@ fn code_expires_and_works_once() {
 }
 
 #[test]
-fn removed_pc_cannot_write_anything() {
+fn removed_pc_cannot_send_anything() {
     let (a, b) = two();
-    a.write("app/a.txt", "hello");
+    a.write("a.txt", "hello");
     b.run_in(b.dir.path(), &["pair", "--remove", "desktop"]).ok();
-    let v = a.sync("app", &b, &[]).code(4);
-    assert_eq!(v["error"], "not_paired");
-    assert!(!b.has("app"));
-    assert_eq!(b.sync("", &a, &[]).code, 4);
+    assert_eq!(a.send(&["a.txt", "laptop"]).code(4)["error"], "not_paired");
+    assert!(!b.inbox().exists());
+    b.write("b.txt", "hello");
+    assert_eq!(b.send(&["b.txt", "desktop"]).code(4)["error"], "not_paired");
+    assert!(!a.inbox().exists());
 }
 
 #[test]
 fn unknown_and_offline_devices_have_clear_errors() {
     let (a, mut b) = two();
-    a.write("app/a.txt", "x");
-    assert_eq!(a.run_in(&a.at("app"), &["sync", "nobody"]).code(4)["error"], "not_paired");
+    a.write("a.txt", "x");
+    assert_eq!(a.send(&["a.txt", "nobody"]).code(4)["error"], "not_paired");
     b.kill_receiver();
-    let v = a.sync("app", &b, &[]).code(3);
+    let v = a.send(&["a.txt", "laptop"]).code(3);
     assert_eq!((v["error"].as_str(), v["retryable"].as_bool()), (Some("device_offline"), Some(true)));
-    assert_eq!(a.run_in(&a.at("app"), &["sync"]).code(2)["error"], "usage");
-    assert_eq!(a.run_in(&a.at("app"), &["sync", "laptop", "--address", "8.8.8.8"]).code(9)["error"], "rejected");
+    assert_eq!(a.send(&[]).code(2)["error"], "usage");
+    // Only addresses on the local network or Tailscale are ever tried.
+    assert_eq!(a.send(&["a.txt", "laptop", "--address", "8.8.8.8"]).code(9)["error"], "rejected");
 }

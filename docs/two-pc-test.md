@@ -1,32 +1,26 @@
 # Test on two real PCs
 
-The automated tests simulate two PCs on one machine. They cannot check discovery, the firewall, start at login, Tailscale or real network speed. This takes about 20 minutes.
+The automated tests simulate two PCs on one machine. They cannot check discovery, the firewall, start at login, Tailscale or real network speed. This takes about 15 minutes.
 
 **A** is the PC that sends, and **B** the one that receives. Run everything in PowerShell.
 
 ## 1. Copy the program
 
-On A:
-
-```powershell
-cargo build --release
-Get-FileHash target\release\agentsend.exe
-```
-
-Copy `agentsend.exe` to `C:\Tools\agentsend` on both PCs. On B, check that `Get-FileHash C:\Tools\agentsend\agentsend.exe` shows the same value. On both, for this window:
+Copy the same `agentsend.exe` to `C:\Tools\agentsend` on both PCs. On both, for this window:
 
 ```powershell
 $env:Path += ";C:\Tools\agentsend"
-git --version
+(Get-FileHash C:\Tools\agentsend\agentsend.exe).Hash
 ```
+
+- [ ] Both show the same value.
 
 ## 2. Firewall
 
 On B:
 
 ```powershell
-mkdir C:\agentsend-test -Force
-agentsend receive --root C:\agentsend-test --install
+agentsend receive --install
 agentsend receive --status
 ```
 
@@ -43,47 +37,13 @@ Run `agentsend pair` on B, then on A enter the code **without** `--address`:
 
 ```powershell
 agentsend pair <code>
-agentsend pair --list
+agentsend devices
 ```
 
 - [ ] A found B on its own.
-- [ ] The list shows B online over `lan`.
+- [ ] B is online over `lan`.
 
-## 4. Overwrite and restore
-
-On A:
-
-```powershell
-mkdir C:\agentsend-a\demo -Force; cd C:\agentsend-a\demo
-git init; "one" > a.txt; git add .
-git -c user.name=Test -c user.email=test@example.com commit -m first
-agentsend sync <B>
-```
-
-On B, make work that exists nowhere else:
-
-```powershell
-cd C:\agentsend-test\demo
-git switch -c only-on-b; "idea" > idea.txt; git add .
-git -c user.name=Test -c user.email=test@example.com commit -m idea
-"loose" > loose.txt
-```
-
-On A:
-
-```powershell
-agentsend sync <B> --overwrite --dry-run
-agentsend sync <B> --overwrite
-```
-
-- [ ] Both list the commit, the branch `only-on-b` and `loose.txt`.
-- [ ] On B, `git branch` no longer shows `only-on-b`.
-
-On B, run the restore command that A printed.
-
-- [ ] `git log --oneline -1` shows `idea`, and `loose.txt` is back.
-
-## 5. Sending files
+## 4. Sending
 
 On A, with any photo and folder:
 
@@ -96,49 +56,43 @@ agentsend send <photo> <B>
 - [ ] The second command says B already has it.
 - [ ] After `agentsend menu`, right-clicking a file and choosing **Send to** shows B, and the file arrives. `agentsend menu --remove` takes it out again.
 
-## 6. Speed
+## 5. Speed
 
-On A:
+On A, make a 1 GB file that does not compress:
 
 ```powershell
-mkdir C:\agentsend-a\big -Force; cd C:\agentsend-a\big
-$f = [IO.File]::Create("$PWD\big.bin"); $b = [byte[]]::new(64MB)
-1..80 | % { [Random]::Shared.NextBytes($b); $f.Write($b) }; $f.Close()
-agentsend sync <B>
+$f = [IO.File]::Create("$HOME\agentsend-test.bin"); $b = [byte[]]::new(64MB); $r = [Random]::new()
+1..16 | % { $r.NextBytes($b); $f.Write($b, 0, $b.Length) }; $f.Close()
+agentsend send "$HOME\agentsend-test.bin" <B>
 ```
 
-Needs PowerShell 7. This sends 5 GB, so gigabit Ethernet needs at least 43 seconds. The first step hashes the file.
+Gigabit Ethernet needs at least 9 seconds.
 
-- [ ] It takes less than about 55 seconds. Time: ______
-- [ ] A second sync takes a few seconds and sends almost nothing. Time: ______
+- [ ] Time: ______
+- [ ] The same file with LocalSend: ______
 
-Then sync a real project with many small files, and note the time: ______
+Then send a folder with many small files, and note the time: ______
 
-## 7. Interruption
+## 6. Interruption
 
-Delete `C:\agentsend-test\big` on B and `C:\agentsend-a\big\.agentsend` on A. Start the sync again and unplug B's network cable for a minute.
+Delete `agentsend-test.bin` from the inbox on B. Send it again, and unplug B's network for a minute.
 
 - [ ] A stops with a clear message, and `$LASTEXITCODE` is 8.
-- [ ] `big.bin` is not in the folder on B.
-- [ ] After plugging it back in, the same command finishes, and sends only the rest of the file.
+- [ ] The file is not in the inbox on B.
+- [ ] After plugging it back in, the same command finishes, and sends only the rest.
 
-## 8. Tailscale
+## 7. Tailscale
 
-With Tailscale connected on both, put them on different networks, for example B on a phone hotspot. On A:
+With Tailscale connected on both, put them on different networks, for example B on a phone hotspot. Run `agentsend devices` on A, then send a file.
 
-```powershell
-agentsend pair --list
-agentsend sync <B>
-```
+- [ ] B is online over `tailscale`, and the file arrives.
 
-- [ ] B is online over `tailscale`, and the sync works.
+## 8. Restart
 
-## 9. Restart
-
-Restart B, log in, and run `agentsend pair --list` on A.
+Restart B, log in, and run `agentsend devices` on A.
 
 - [ ] B is online without starting anything by hand.
 
 ## Clean up
 
-On B: `agentsend receive --uninstall`, then `agentsend receive --stop`. On both, delete the test folders. To forget the pairing too, delete `%USERPROFILE%\.agentsend`.
+Delete `agentsend-test.bin` on both. To remove agentsend from B, run `agentsend receive --uninstall`, then `agentsend receive --stop`. To forget the pairing too, delete `%USERPROFILE%\.agentsend`.

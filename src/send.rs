@@ -2,18 +2,15 @@
 //!
 //! Nothing in the inbox is ever replaced: a name that is taken gets a number.
 
-use crate::apply::{Staging, move_new, placed_by_move};
-use crate::client;
 use crate::config::{Config, Peer};
 use crate::delta::{self, Sketch};
 use crate::error::{Context, Error, Kind, Result, err};
-use crate::folder::Folder;
+use crate::files::{self, FileEntry, Hash, SMALL, hash_file};
 use crate::net::{self, Conn, Frame};
 use crate::paths;
-use crate::plan::Op;
 use crate::proto::{Reply, Request, Transfer, VERSION};
-use crate::scan::{self, FileEntry, Hash, SMALL, hash_file};
-use crate::server::{Receiver, free_space};
+use crate::staging::{self, Staging, clear_readonly, move_new, placed_by_move};
+use crate::transfer::{self, Receiver, free_space};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -126,11 +123,11 @@ fn entry(source: &Source, read: Option<(u64, (i64, u32), Hash)>) -> Result<FileE
     let Some((size, mtime, hash)) = read else {
         return err(Kind::Interrupted, format!("{} is still being written", source.path.display()));
     };
-    Ok(FileEntry { path: source.rel.clone(), size, mtime, hash, tracked: false, clean: false, unresolved: false })
+    Ok(FileEntry { path: source.rel.clone(), size, mtime, hash })
 }
 
 fn read_all(sources: &[&Source]) -> Result<Vec<FileEntry>> {
-    sources.par_iter().map(|s| entry(s, scan::read_file(&s.path).map_err(|e| unreadable(s, e))?)).collect()
+    sources.par_iter().map(|s| entry(s, files::read_file(&s.path).map_err(|e| unreadable(s, e))?)).collect()
 }
 
 /// Reads and sends small files at the same time. Returns every file, in order.
@@ -153,7 +150,7 @@ fn read_ahead(conn: &mut Conn, items: &[Listed], progress: &mut dyn FnMut(u64)) 
     let mut read: Vec<HashMap<String, FileEntry>> = items.iter().map(|_| HashMap::new()).collect();
     std::thread::scope(|s| {
         let hashing = s.spawn(|| read_all(&large.iter().map(|(_, f)| *f).collect::<Vec<_>>()));
-        client::ahead(
+        transfer::ahead(
             |out| {
                 for some in groups.chunks(8) {
                     let ready: Vec<Result<_>> = some.par_iter().map(|g| load(g)).collect();
@@ -170,7 +167,7 @@ fn read_ahead(conn: &mut Conn, items: &[Listed], progress: &mut dyn FnMut(u64)) 
                     read[item].insert(f.path.clone(), f);
                 }
                 progress(size);
-                client::stopped(conn)
+                transfer::stopped(conn)
             },
         )?;
         for ((item, _), f) in large.iter().zip(hashing.join().expect("no panic")?) {
@@ -187,7 +184,7 @@ type Loaded = (Vec<AheadFile>, Vec<(usize, FileEntry)>, bool, Vec<u8>, u64);
 fn load(group: &[(usize, &Source)]) -> Result<Loaded> {
     let (mut list, mut entries, mut all) = (vec![], vec![], vec![]);
     // Virus scanners check several files at once, but each one takes long.
-    let read: Vec<_> = group.par_iter().map(|(_, f)| scan::read_small(&f.path).map_err(|e| unreadable(f, e))).collect::<Result<_>>()?;
+    let read: Vec<_> = group.par_iter().map(|(_, f)| files::read_small(&f.path).map_err(|e| unreadable(f, e))).collect::<Result<_>>()?;
     for ((item, source), read) in group.iter().zip(read) {
         let (meta, data) = read.unzip();
         let f = entry(source, meta)?;
@@ -219,7 +216,7 @@ fn inside(
         let why = if kind.is_symlink() {
             Some("link".to_string())
         } else if name.eq_ignore_ascii_case(".git") {
-            Some("Git history can hold commands. Use `agentsend sync` to send a repo with its history".into())
+            Some("Git history is not sent, because it can hold commands. Push it to GitHub, or zip the folder".into())
         } else if let Err(e) = paths::check_name(&name) {
             Some(e.message)
         } else if !secrets && kind.is_file() && paths::is_secret(&name) {
@@ -253,7 +250,7 @@ pub fn send(
     let (dialed, listed) = std::thread::scope(|s| {
         let dial = s.spawn(|| {
             let (mut conn, via) = net::dial(config, &id, &peer, address)?;
-            conn.send(&Request::Hello(String::new()))?;
+            conn.send(&Request::Hello)?;
             match conn.recv()? {
                 Reply::Welcome => Ok((conn, via)),
                 _ => err(Kind::Rejected, "unexpected answer"),
@@ -312,12 +309,11 @@ pub fn send(
         _ => return err(Kind::Rejected, "unexpected answer"),
     };
     let by_hash = sources.iter().map(|(h, f)| (*h, f)).collect();
-    let sent = client::send_files(&mut conn, Path::new(""), &by_hash, &plan.need, &plan.partial, &plan.sketches, &mut |d, t| {
-        progress(done + d, done + t)
-    })
-    .and_then(|_| conn.send(&Transfer::Commit));
+    let sent =
+        transfer::send_files(&mut conn, &by_hash, &plan.need, &plan.partial, &plan.sketches, &mut |d, t| progress(done + d, done + t))
+            .and_then(|_| conn.send(&Transfer::Commit));
     if let Err(e) = sent {
-        return Err(client::their_reason(&mut conn, e, there));
+        return Err(transfer::their_reason(&mut conn, e, there));
     }
     match conn.recv()? {
         Reply::Saved(saved) => Ok(Outcome { saved, device: peer.name, via, files, bytes, bytes_sent: conn.sent, skipped }),
@@ -498,7 +494,7 @@ fn receive_ahead(conn: &mut Conn, offer: &Offer, ahead: bool, tree: &Path, place
             }
             let mut file = std::fs::File::create_new(&to).context(FAILED)?;
             std::io::Write::write_all(&mut file, data).context(FAILED)?;
-            scan::set_file_time(&file, f.mtime);
+            files::set_file_time(&file, f.mtime);
             placed.lock().unwrap().insert(rel, (f.hash, f.size.into()));
         }
         Ok(())
@@ -541,28 +537,49 @@ fn receive_ahead(conn: &mut Conn, offer: &Offer, ahead: bool, tree: &Path, place
     Ok((items, placed.into_inner().unwrap()))
 }
 
-pub fn receive(conn: &mut Conn, config: &Config, peer: &Peer, req: Offer) -> Result<()> {
+/// Answers one connection from a paired PC.
+pub fn handle(conn: &mut Conn, config: &Config, peer: &Peer) -> Result<()> {
+    conn.set_timeout(Some(Duration::from_secs(120)))?;
+    let mut request = conn.recv()?;
+    // The other PC greets first and sends its offer once it has listed its files.
+    if let Request::Hello = request {
+        conn.send(&Reply::Welcome)?;
+        // Listing a large folder can take long.
+        conn.set_timeout(None)?;
+        request = match conn.recv() {
+            Ok(r) => r,
+            Err(_) => return Ok(()),
+        };
+    }
+    conn.set_timeout(None)?;
+    let Request::Send(offer) = request else { return err(Kind::Rejected, "unexpected message") };
+    let result = receive(conn, config, peer, offer);
+    if let Err(e) = &result {
+        let _ = conn.send(&Reply::Failed(e.clone()));
+        conn.linger();
+    }
+    result
+}
+
+fn receive(conn: &mut Conn, config: &Config, peer: &Peer, req: Offer) -> Result<()> {
     if req.version != VERSION {
         return err(Kind::Rejected, "the PCs have different agentsend versions. Update both");
     }
     req.items.iter().try_for_each(|(name, _)| paths::check_name(name))?;
     let inbox = config.inbox()?;
     std::fs::create_dir_all(&inbox).context(format!("cannot create {}", inbox.display()))?;
-    let folder = Folder { path: inbox.clone(), repo: false };
+    let data = inbox.join(".agentsend");
     // Transfers to one inbox take turns.
     let start = Instant::now();
     let _lock = loop {
-        match folder.lock() {
+        match staging::lock(&data) {
             Err(e) if e.kind == Kind::Busy && start.elapsed() < Duration::from_secs(20) => std::thread::sleep(Duration::from_millis(100)),
-            other => {
-                break other
-                    .map_err(|e| if e.kind == Kind::Busy { Error::new(Kind::Busy, "it is still receiving something else") } else { e })?;
-            }
+            other => break other?,
         }
     };
-    hide(&folder.data());
+    hide(&data);
 
-    let mut staging = Staging::open(&folder)?;
+    let mut staging = Staging::open(&data)?;
     // Each item is put together in its own place, and most files go straight there.
     let places: Vec<String> = req.items.iter().map(|_| format!("item-{}", crate::config::random_hex(8))).collect();
     let names: HashSet<String> = req.items.iter().map(|(n, _)| paths::key(n)).collect();
@@ -595,7 +612,7 @@ pub fn receive(conn: &mut Conn, config: &Config, peer: &Peer, req: Offer) -> Res
                     in_place += 1;
                 }
                 Some(_) => return err(Kind::Rejected, "unexpected message"),
-                None => all.push(Op::Add(FileEntry { path: at, ..f.clone() })),
+                None => all.push(FileEntry { path: at, ..f.clone() }),
             }
         }
     }
@@ -603,7 +620,7 @@ pub fn receive(conn: &mut Conn, config: &Config, peer: &Peer, req: Offer) -> Res
         return err(Kind::Rejected, "a file was sent that is not in the list");
     }
     let wanted = placed_by_move(&all);
-    let space = space_needed(all.iter().filter_map(Op::incoming), |h| staging.has(h), &staging.partials(wanted.values().copied()));
+    let space = space_needed(all.iter(), |h| staging.has(h), &staging.partials(wanted.values().copied()));
     if free_space(&inbox).is_some_and(|free| free < space.saturating_add(64 << 20)) {
         return err(Kind::DiskFull, format!("not enough disk space there: {} MB needed", (space >> 20) + 64));
     }
@@ -629,7 +646,7 @@ pub fn receive(conn: &mut Conn, config: &Config, peer: &Peer, req: Offer) -> Res
     }
     let have = partial.iter().map(|(h, n)| (*h, *n)).collect();
     conn.send(&Reply::SendPlan(SendPlan { need: order, partial: have, sketches }))?;
-    let receiver = Receiver::plain(&staging, &need, &partial, &old);
+    let receiver = Receiver { staging: &staging, need: &need, partial: &partial, old: &old };
     let copy = || copies.par_iter().try_for_each(|(from, f)| copy_checked(from, &staging.path(&f.hash), f));
     let (received, copied) = std::thread::scope(|s| {
         let copying = s.spawn(copy);
@@ -637,7 +654,7 @@ pub fn receive(conn: &mut Conn, config: &Config, peer: &Peer, req: Offer) -> Res
     });
     received.and(copied)?;
     // Files with the same content as another one.
-    all.par_iter().filter_map(Op::incoming).try_for_each(|f| {
+    all.par_iter().try_for_each(|f| {
         let (from, to) = (staging.path(&f.hash), staging.tree().join(&f.path));
         if from == to {
             return Ok(());
@@ -669,14 +686,14 @@ const FAILED: &str = "cannot store a file there";
 fn copy_checked(from: &Path, to: &Path, f: &FileEntry) -> Result<()> {
     let hash = if f.size > SMALL {
         std::fs::copy(from, to).context(FAILED)?;
-        crate::apply::clear_readonly(to);
-        scan::set_time(to, f.mtime);
+        clear_readonly(to);
+        files::set_time(to, f.mtime);
         hash_file(to).context(FAILED)?
     } else {
         let data = std::fs::read(from).context("cannot read a file there")?;
         let mut file = std::fs::File::create(to).context(FAILED)?;
         std::io::Write::write_all(&mut file, &data).context(FAILED)?;
-        scan::set_file_time(&file, f.mtime);
+        files::set_file_time(&file, f.mtime);
         *blake3::hash(&data).as_bytes()
     };
     if hash != f.hash {
@@ -731,15 +748,7 @@ mod tests {
 
     #[test]
     fn space_that_is_already_used_is_not_needed_again() {
-        let f = |n: u8, size| FileEntry {
-            path: n.to_string(),
-            size,
-            mtime: (0, 0),
-            hash: [n; 32],
-            tracked: false,
-            clean: false,
-            unresolved: false,
-        };
+        let f = |n: u8, size| FileEntry { path: n.to_string(), size, mtime: (0, 0), hash: [n; 32] };
         let item = Item { name: "a".into(), folder: true, files: vec![f(1, 100), f(2, 50), f(2, 50), f(3, 1000)], empty: vec![] };
         let need = |has: u8, partial: &[(Hash, u64)]| space_needed(item.files.iter(), |h| h[0] == has, &partial.iter().copied().collect());
         assert_eq!(need(0, &[]), 1200);
@@ -764,15 +773,7 @@ mod tests {
 
     #[test]
     fn unsafe_items_are_refused() {
-        let f = |path: &str| FileEntry {
-            path: path.into(),
-            size: 1,
-            mtime: (0, 0),
-            hash: [0; 32],
-            tracked: false,
-            clean: false,
-            unresolved: false,
-        };
+        let f = |path: &str| FileEntry { path: path.into(), size: 1, mtime: (0, 0), hash: [0; 32] };
         let item = |name: &str, folder, files: Vec<FileEntry>| [Item { name: name.into(), folder, files, empty: vec![] }];
         assert!(check(&item("a", true, vec![f("b/c")])).is_ok());
         for bad in [

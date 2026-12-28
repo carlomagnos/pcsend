@@ -1,6 +1,6 @@
 # agentsend
 
-Send files and sync folders between your Windows PCs, over your local network or Tailscale. No cloud, no account, no size limit.
+Send files and folders between your Windows PCs with one command, over your local network or Tailscale. No cloud, no account, no size limit.
 
 ```console
 > agentsend send photo.jpg laptop
@@ -8,8 +8,8 @@ photo.jpg -> C:\Users\you\Downloads\agentsend\photo.jpg
 Sent 1 file (2.5 MB) to laptop over lan in 0.1 s.
 ```
 
-- **Send** puts files or folders in the other PC's inbox. Nothing there is ever replaced.
-- **Sync** updates a project on the other PC, including unfinished work and Git history. Anything it replaces is backed up first.
+- **No clicking accept.** Files go straight to the other PC's inbox. Nothing there is ever replaced.
+- **Fast.** Files that are already there are not sent again. If a large file changed, only the changed parts are sent.
 - **Private.** Everything is encrypted, and only PCs you paired can connect.
 - **Reliable.** Every file is checked on arrival, and interrupted transfers continue where they stopped.
 - **Made for scripts and AI agents.** No questions, JSON output and clear exit codes.
@@ -18,7 +18,7 @@ Sent 1 file (2.5 MB) to laptop over lan in 0.1 s.
 
 ## Install
 
-You need 64-bit Windows 10 or 11. Syncing also needs [Git](https://git-scm.com/download/win).
+You need 64-bit Windows 10 or 11.
 
 Download `agentsend-windows-x64.zip` from [Releases](https://github.com/carlomagnos/agentsend/releases) and unzip it to a folder in your `PATH`, on both PCs. The program is not code-signed, so Windows may warn you the first time you run it.
 
@@ -58,35 +58,11 @@ To send from Explorer instead, run `agentsend menu` once. Your paired PCs then a
 
 Files arrive in `Downloads\agentsend`. To use another folder, run `agentsend receive --inbox <folder>` on the PC that receives.
 
-If a name is taken, the new file becomes `photo (2).jpg`. A file that is already there is not sent again. Inside folders, files that look like secrets, such as `.env`, are left out unless you add `--include-secrets`.
-
-## Sync a folder
-
-On the PC that receives, choose once where your projects are:
-
-```powershell
-agentsend receive --root D:\projects
-```
-
-Then run `sync` inside a project:
-
-```powershell
-agentsend sync laptop                # add and update, delete nothing
-agentsend sync laptop --dry-run      # only show what would happen
-agentsend sync laptop --watch        # keep syncing as you save
-agentsend sync laptop --overwrite    # make an exact mirror
-```
-
-If both PCs changed the same file, both versions are kept. Ignored files and secrets are never sent or deleted.
-
-To undo a sync, run `agentsend restore` **on the PC that was changed**. It lists the backups, and `agentsend restore <id>` brings one back.
-
-[docs/sync.md](docs/sync.md) has the exact rules. To leave a summary for whoever continues the work, use [`agentsend handoff`](docs/sync.md#hand-off-work).
+If a name is taken, the new file becomes `photo (2).jpg`. A file that is already there is not sent again. Inside folders, files that look like secrets, such as `.env`, are left out unless you add `--include-secrets`. `.git` folders and links are always left out. agentsend lists everything it skipped.
 
 ## More
 
 - [For scripts and AI agents](docs/agents.md): JSON fields, exit codes and a skill for Claude Code
-- [How syncing works](docs/sync.md)
 - [Design](docs/design.md)
 
 ```powershell
@@ -101,7 +77,7 @@ agentsend pair --remove laptop      # stop trusting a PC
 - Each PC has its own key, stored with Windows DPAPI. Both sides must present a key saved during pairing, over TLS 1.3.
 - The pairing code works once, for 2 minutes and 3 attempts. It is never sent, and SPAKE2 keeps it from being guessed offline.
 - Only local network and Tailscale addresses can connect.
-- A paired PC can add files to your inbox and change any project inside your `--root` folder, so only pair PCs you control. It cannot write anywhere else.
+- A paired PC can add files to your inbox, so only pair PCs you control. It cannot write anywhere else, or change files that are already there.
 - Received files are never run.
 
 Found a security problem? Please report it privately through the repo's Security tab.
@@ -113,10 +89,9 @@ Found a security problem? Please report it privately through the repo's Security
 | The other PC is offline | `agentsend receive --status` there. It lists firewall and network problems |
 | LAN does not work, Tailscale does | The network is probably marked Public. If you trust it, set it to Private in Windows Settings |
 | You use another firewall or a VPN | Allow `agentsend.exe` in the firewall, and local network sharing in the VPN |
-| PCs do not find each other | `--address <ip>` on `pair` or `sync` |
-| It refuses to overwrite a folder | It was never synced from this PC. Run a normal sync first |
+| PCs do not find each other | `--address <ip>` on `pair` or `send` |
 
-Settings and logs are in `%USERPROFILE%\.agentsend`. Sync backups are in `.git\agentsend` in repos, and in `.agentsend` in other folders.
+Settings and logs are in `%USERPROFILE%\.agentsend`.
 
 ## Development
 

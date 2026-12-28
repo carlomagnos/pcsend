@@ -9,8 +9,6 @@ pub const DEFAULT_PORT: u16 = 47810;
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Settings {
     pub name: Option<String>,
-    /// Holds the synced projects.
-    pub root: Option<PathBuf>,
     /// Where files that others send arrive.
     pub inbox: Option<PathBuf>,
     pub port: Option<u16>,

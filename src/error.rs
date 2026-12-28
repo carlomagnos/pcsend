@@ -42,9 +42,6 @@ impl Kind {
     }
 }
 
-/// Exit code for a sync that worked but left something for a person to merge.
-pub const EXIT_NEEDS_ATTENTION: i32 = 20;
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Error {
     pub kind: Kind,

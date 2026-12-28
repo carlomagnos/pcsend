@@ -128,7 +128,7 @@ impl Conn {
 
     fn frame(&mut self, tag: u8, data: &[u8]) -> Result<()> {
         if data.len() > MAX_FRAME {
-            return err(Kind::Rejected, "too many files for one sync");
+            return err(Kind::Rejected, "too many files at once. Send them in parts");
         }
         self.out.push(tag);
         self.out.extend_from_slice(&(data.len() as u32).to_le_bytes());

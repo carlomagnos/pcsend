@@ -64,10 +64,10 @@ impl Ran {
 impl Pc {
     pub fn new(name: &str) -> Pc {
         let dir = tempfile::Builder::new().prefix("agentsend-test-").tempdir().unwrap();
-        std::fs::create_dir_all(dir.path().join("projects")).unwrap();
+        std::fs::create_dir_all(dir.path().join("files")).unwrap();
         let pc = Pc { name: name.into(), dir, port: next_port(), receiver: None };
         std::fs::create_dir_all(pc.home()).unwrap();
-        let settings = serde_json::json!({"name": name, "port": pc.port, "root": pc.root()});
+        let settings = serde_json::json!({"name": name, "port": pc.port});
         std::fs::write(pc.home().join("settings.json"), settings.to_string()).unwrap();
         pc
     }
@@ -77,7 +77,7 @@ impl Pc {
     }
 
     pub fn root(&self) -> PathBuf {
-        self.dir.path().join("projects")
+        self.dir.path().join("files")
     }
 
     pub fn at(&self, rel: &str) -> PathBuf {
@@ -90,15 +90,6 @@ impl Pc {
         std::fs::write(path, content).unwrap();
     }
 
-    #[track_caller]
-    pub fn read(&self, rel: &str) -> String {
-        std::fs::read_to_string(self.at(rel)).unwrap_or_else(|e| panic!("{rel} on {}: {e}", self.name))
-    }
-
-    pub fn has(&self, rel: &str) -> bool {
-        self.at(rel).exists()
-    }
-
     pub fn command(&self, cwd: &Path, args: &[&str]) -> Command {
         let mut c = Command::new(env!("CARGO_BIN_EXE_agentsend"));
         c.args(args)
@@ -106,9 +97,6 @@ impl Pc {
             .env("AGENTSEND_HOME", self.home())
             .env("AGENTSEND_NO_DISCOVERY", "1")
             .env("AGENTSEND_LOCAL_ONLY", "1")
-            .env("AGENTSEND_TEST_COMPARE", "1")
-            .env("GIT_CONFIG_GLOBAL", "NUL")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
             .stdin(Stdio::null());
         c
     }
@@ -126,20 +114,18 @@ impl Pc {
         }
     }
 
-    /// Runs `sync` from a project folder.
-    pub fn sync(&self, project: &str, to: &Pc, extra: &[&str]) -> Ran {
-        let mut args = vec!["sync", &to.name];
-        args.extend(extra);
-        self.run_in(&self.at(project), &args)
+    /// Runs `send` from the folder with this PC's files.
+    pub fn send(&self, args: &[&str]) -> Ran {
+        self.run_in(&self.root(), &[&["send"], args].concat())
+    }
+
+    pub fn inbox(&self) -> PathBuf {
+        self.home().join("inbox")
     }
 
     pub fn receive(&mut self) {
-        self.receive_with(&[]);
-    }
-
-    pub fn receive_with(&mut self, env: &[(&str, &str)]) {
         let mut c = self.command(self.dir.path(), &["receive", "--foreground"]);
-        c.envs(env.iter().copied()).stdout(Stdio::null()).stderr(Stdio::null());
+        c.stdout(Stdio::null()).stderr(Stdio::null());
         c.stderr(Stdio::piped());
         let mut child = c.spawn().unwrap();
         // Rewritten on every start, unlike the port, which can still be closing.
@@ -165,43 +151,6 @@ impl Pc {
             let _ = c.kill();
             let _ = c.wait();
         }
-    }
-
-    #[track_caller]
-    pub fn git(&self, project: &str, args: &[&str]) -> String {
-        let out = Command::new("git")
-            .args(["-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "init.defaultBranch=main"])
-            .args(args)
-            .current_dir(self.at(project))
-            .env("GIT_CONFIG_GLOBAL", "NUL")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .output()
-            .unwrap();
-        assert!(out.status.success(), "git {args:?} on {}: {}", self.name, String::from_utf8_lossy(&out.stderr));
-        String::from_utf8_lossy(&out.stdout).trim_end().to_string()
-    }
-
-    #[track_caller]
-    pub fn commit(&self, project: &str, file: &str, content: &str) -> String {
-        self.write(&format!("{project}/{file}"), content);
-        self.git(project, &["add", file]);
-        self.git(project, &["commit", "-q", "-m", &format!("change {file}")]);
-        self.git(project, &["rev-parse", "HEAD"])
-    }
-
-    /// Everything Git knows, as comparable text.
-    #[track_caller]
-    pub fn snapshot(&self, project: &str) -> Vec<String> {
-        let ask = [
-            &["for-each-ref", "--format=%(refname) %(objectname)", "refs/heads", "refs/tags", "refs/stash"][..],
-            &["status", "--porcelain", "--branch", "-uall"],
-            &["stash", "list", "--format=%H %gs"],
-            &["ls-files", "-s"],
-        ];
-        std::thread::scope(|s| {
-            let all: Vec<_> = ask.iter().map(|a| s.spawn(|| self.git(project, a))).collect();
-            all.into_iter().map(|t| t.join().unwrap()).collect()
-        })
     }
 }
 
@@ -250,12 +199,12 @@ pub fn noise(seed: u64, len: usize) -> Vec<u8> {
     .collect()
 }
 
-/// Every file with its content and time, except Git's and agentsend's own.
+/// Every file with its content and time, except agentsend's own.
 pub fn files(root: &Path) -> std::collections::BTreeMap<String, (std::time::SystemTime, Vec<u8>)> {
     fn add(root: &Path, dir: &Path, out: &mut std::collections::BTreeMap<String, (std::time::SystemTime, Vec<u8>)>) {
         for e in std::fs::read_dir(dir).unwrap().flatten() {
             let p = e.path();
-            if e.file_name() == ".git" || e.file_name() == ".agentsend" {
+            if e.file_name() == ".agentsend" {
                 continue;
             }
             if p.is_dir() {
@@ -281,8 +230,4 @@ pub fn two() -> (Pc, Pc) {
     a.receive();
     b.receive();
     (a, b)
-}
-
-pub fn list(v: &Value) -> Vec<String> {
-    v.as_array().unwrap_or_else(|| panic!("not a list: {v}")).iter().map(|x| x.as_str().unwrap().to_string()).collect()
 }

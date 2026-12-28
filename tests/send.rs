@@ -2,23 +2,15 @@ mod common;
 use common::*;
 use serde_json::Value;
 
-fn send(from: &Pc, args: &[&str]) -> Ran {
-    from.run_in(&from.root(), &[&["send"], args].concat())
-}
-
-fn inbox(pc: &Pc) -> std::path::PathBuf {
-    pc.home().join("inbox")
-}
-
 fn names(pc: &Pc) -> Vec<String> {
-    let mut all: Vec<String> = std::fs::read_dir(inbox(pc)).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+    let mut all: Vec<String> = std::fs::read_dir(pc.inbox()).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
     all.retain(|n| n != ".agentsend");
     all.sort();
     all
 }
 
 fn text(pc: &Pc, rel: &str) -> String {
-    std::fs::read_to_string(inbox(pc).join(rel)).unwrap_or_else(|e| panic!("{rel}: {e}"))
+    std::fs::read_to_string(pc.inbox().join(rel)).unwrap_or_else(|e| panic!("{rel}: {e}"))
 }
 
 #[test]
@@ -30,17 +22,16 @@ fn files_and_folders_arrive() {
     a.write("code/zero", "");
     a.write("code/big.bin", noise(3, 3_000_000));
     std::fs::create_dir_all(a.at("code/empty/inner")).unwrap();
-    let v = send(&a, &["photo.jpg", "code", "laptop"]).ok();
+    let v = a.send(&["photo.jpg", "code", "laptop"]).ok();
     assert_eq!(v["files"], 5, "{v}");
     assert_eq!(names(&b), ["code", "photo.jpg"]);
-    assert_eq!(files(&inbox(&b).join("code")), files(&a.at("code")));
-    assert!(inbox(&b).join("code/empty/inner").is_dir());
-    assert_eq!(v["saved"][0]["path"], inbox(&b).join("photo.jpg").display().to_string());
-    // Sending works in both directions, and the synced projects stay out of it.
+    assert_eq!(files(&b.inbox().join("code")), files(&a.at("code")));
+    assert!(b.inbox().join("code/empty/inner").is_dir());
+    assert_eq!(v["saved"][0]["path"], b.inbox().join("photo.jpg").display().to_string());
+    // Sending works in both directions.
     b.write("reply.txt", "thanks");
-    send(&b, &["reply.txt", "desktop"]).ok();
+    b.send(&["reply.txt", "desktop"]).ok();
     assert_eq!(text(&a, "reply.txt"), "thanks");
-    assert!(!b.has("code") && !b.has("photo.jpg"));
 }
 
 #[test]
@@ -49,25 +40,25 @@ fn nothing_in_the_inbox_is_replaced() {
     a.write("note.txt", "one");
     a.write("dir/a.txt", "one");
     a.write("dir/large.bin", noise(1, 2_000_000));
-    send(&a, &["note.txt", "dir", "laptop"]).ok();
+    a.send(&["note.txt", "dir", "laptop"]).ok();
     // The same again is not stored twice.
-    let v = send(&a, &["note.txt", "dir", "laptop"]).ok();
+    let v = a.send(&["note.txt", "dir", "laptop"]).ok();
     assert!(v["saved"].as_array().unwrap().iter().all(|s| s["already_there"] == true), "{v}");
     assert!(v["bytes_sent"].as_u64().unwrap() < 2000);
     assert_eq!(names(&b), ["dir", "note.txt"]);
     // A new version gets a new name, and only what is new is sent.
     a.write("note.txt", "two");
     a.write("dir/a.txt", "two");
-    let v = send(&a, &["note.txt", "dir", "laptop"]).ok();
+    let v = a.send(&["note.txt", "dir", "laptop"]).ok();
     assert!(v["bytes_sent"].as_u64().unwrap() < 5000, "{v}");
     assert_eq!(names(&b), ["dir", "dir (2)", "note (2).txt", "note.txt"]);
     assert_eq!((text(&b, "note.txt"), text(&b, "note (2).txt")), ("one".into(), "two".into()));
     assert_eq!((text(&b, "dir/a.txt"), text(&b, "dir (2)/a.txt")), ("one".into(), "two".into()));
-    assert_eq!(std::fs::read(inbox(&b).join("dir (2)/large.bin")).unwrap(), noise(1, 2_000_000));
+    assert_eq!(std::fs::read(b.inbox().join("dir (2)/large.bin")).unwrap(), noise(1, 2_000_000));
     // Two files with the same name from different folders.
     a.write("x/same.txt", "x");
     a.write("y/same.txt", "y");
-    send(&a, &["x/same.txt", "y/same.txt", "laptop"]).ok();
+    a.send(&["x/same.txt", "y/same.txt", "laptop"]).ok();
     assert_eq!((text(&b, "same.txt"), text(&b, "same (2).txt")), ("x".into(), "y".into()));
 }
 
@@ -78,13 +69,13 @@ fn risky_things_stay_behind() {
     a.write("app/main.rs", "1");
     std::fs::create_dir_all(a.at("app/.git/hooks")).unwrap();
     a.write("app/.git/hooks/post-checkout", "danger");
-    let v = send(&a, &["app", "laptop"]).ok();
+    let v = a.send(&["app", "laptop"]).ok();
     assert_eq!(v["skipped"].as_array().unwrap().len(), 2, "{v}");
-    assert!(!inbox(&b).join("app/.git").exists() && !inbox(&b).join("app/.env").exists());
-    send(&a, &["app", "laptop", "--include-secrets"]).ok();
+    assert!(!b.inbox().join("app/.git").exists() && !b.inbox().join("app/.env").exists());
+    a.send(&["app", "laptop", "--include-secrets"]).ok();
     assert_eq!(text(&b, "app (2)/.env"), "KEY=1");
     // Naming a file is clear enough.
-    send(&a, &["app/.env", "laptop"]).ok();
+    a.send(&["app/.env", "laptop"]).ok();
     assert_eq!(text(&b, ".env"), "KEY=1");
 }
 
@@ -92,14 +83,14 @@ fn risky_things_stay_behind() {
 fn problems_have_clear_answers() {
     let (a, mut b) = two();
     a.write("a.txt", "1");
-    assert_eq!(send(&a, &["missing.txt", "laptop"]).code(5)["error"], "source");
-    assert_eq!(send(&a, &["a.txt", "nobody"]).code(4)["error"], "not_paired");
-    send(&a, &["a.txt"]).code(2);
+    assert_eq!(a.send(&["missing.txt", "laptop"]).code(5)["error"], "source");
+    assert_eq!(a.send(&["a.txt", "nobody"]).code(4)["error"], "not_paired");
+    a.send(&["a.txt"]).code(2);
     let devices = |pc: &Pc| -> Value { pc.run_in(&pc.root(), &["devices"]).ok()["devices"][0].clone() };
     assert_eq!((&devices(&a)["name"], &devices(&a)["online"]), (&"laptop".into(), &true.into()));
     b.kill_receiver();
     assert_eq!(devices(&a)["online"], false);
-    send(&a, &["a.txt", "laptop"]).code(3);
+    a.send(&["a.txt", "laptop"]).code(3);
 }
 
 #[test]
@@ -109,7 +100,7 @@ fn interrupted_send_continues() {
     let content = noise(2, SIZE);
     a.write("big.bin", &content);
     let mut child = a.command(&a.root(), &["send", "big.bin", "laptop"]).stderr(std::process::Stdio::null()).spawn().unwrap();
-    let staging = inbox(&b).join(".agentsend/staging");
+    let staging = b.inbox().join(".agentsend/staging");
     let size =
         || -> u64 { std::fs::read_dir(&staging).into_iter().flatten().flatten().map(|e| e.path().metadata().map_or(0, |m| m.len())).sum() };
     while size() < 20_000_000 {
@@ -121,25 +112,38 @@ fn interrupted_send_continues() {
     let kept = size();
     assert!(names(&b).is_empty(), "a partial file is visible");
     b.receive();
-    let v = send(&a, &["big.bin", "laptop"]).ok();
+    let v = a.send(&["big.bin", "laptop"]).ok();
     assert!(v["bytes_sent"].as_u64().unwrap() < SIZE as u64 - kept + 1_000_000, "{kept} {v}");
-    assert!(std::fs::read(inbox(&b).join("big.bin")).unwrap() == content);
+    assert!(std::fs::read(b.inbox().join("big.bin")).unwrap() == content);
 }
 
 #[test]
-fn receiving_files_needs_no_project_folder() {
+fn links_are_never_followed() {
+    let (a, b) = two();
+    a.write("outside/private.txt", "stays here");
+    a.write("dir/a.txt", "1");
+    let made =
+        std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).args([a.at("dir").join("link"), a.at("outside")]).output().unwrap();
+    assert!(made.status.success() && a.at("dir/link/private.txt").exists());
+    let v = a.send(&["dir", "laptop"]).ok();
+    assert_eq!(v["skipped"][0]["reason"], "link", "{v}");
+    assert_eq!(text(&b, "dir/a.txt"), "1");
+    assert!(!b.inbox().join("dir/link").exists());
+}
+
+/// Settings from before syncing was removed still name a folder for projects.
+#[test]
+fn older_settings_still_work() {
     let (a, mut b) = two();
     b.kill_receiver();
     let settings = b.home().join("settings.json");
     let mut v: Value = serde_json::from_slice(&std::fs::read(&settings).unwrap()).unwrap();
-    v.as_object_mut().unwrap().remove("root");
+    v["root"] = "D:\\projects".into();
     std::fs::write(&settings, v.to_string()).unwrap();
     b.receive();
     a.write("a.txt", "1");
-    send(&a, &["a.txt", "laptop"]).ok();
+    a.send(&["a.txt", "laptop"]).ok();
     assert_eq!(text(&b, "a.txt"), "1");
-    a.write("app/a.txt", "1");
-    assert_eq!(a.sync("app", &b, &[]).code(11)["error"], "setup");
 }
 
 #[test]
@@ -148,7 +152,7 @@ fn same_thing_named_twice_is_stored_once() {
     a.write("a.txt", "1");
     a.write("copy/a.txt", "1");
     a.write("dir/x", "1");
-    let v = send(&a, &["a.txt", "a.txt", "copy/a.txt", "dir", "dir", "laptop"]).ok();
+    let v = a.send(&["a.txt", "a.txt", "copy/a.txt", "dir", "dir", "laptop"]).ok();
     assert_eq!(names(&b), ["a.txt", "dir"], "{v}");
     let already: Vec<bool> = v["saved"].as_array().unwrap().iter().map(|s| s["already_there"].as_bool().unwrap()).collect();
     assert_eq!(already, [false, true, true, false, true]);
@@ -160,13 +164,13 @@ fn stopping_in_the_last_step_keeps_what_arrived() {
     let content = noise(5, 3_000_000);
     a.write("dir/large.bin", &content);
     // What is left if the PC loses power while a folder is being put together.
-    let left = inbox(&b).join(".agentsend/staging/tree/item-0011223344556677");
+    let left = b.inbox().join(".agentsend/staging/tree/item-0011223344556677");
     std::fs::create_dir_all(&left).unwrap();
     std::fs::write(left.join("large.bin"), &content).unwrap();
-    let v = send(&a, &["dir", "laptop"]).ok();
+    let v = a.send(&["dir", "laptop"]).ok();
     assert!(v["bytes_sent"].as_u64().unwrap() < 5000, "{v}");
-    assert!(std::fs::read(inbox(&b).join("dir/large.bin")).unwrap() == content);
-    assert!(!inbox(&b).join(".agentsend/staging").exists());
+    assert!(std::fs::read(b.inbox().join("dir/large.bin")).unwrap() == content);
+    assert!(!b.inbox().join(".agentsend/staging").exists());
 }
 
 #[test]
@@ -212,7 +216,7 @@ fn only_changed_pieces_of_large_files_are_sent() {
     let mut content = noise(7, 20_000_000);
     a.write("video.bin", &content);
     a.write("dir/disk.img", &content);
-    send(&a, &["video.bin", "dir", "laptop"]).ok();
+    a.send(&["video.bin", "dir", "laptop"]).ok();
     let first = content.clone();
     for round in 2..4u8 {
         // Added in the middle, so everything after it moves.
@@ -220,13 +224,13 @@ fn only_changed_pieces_of_large_files_are_sent() {
         a.write("video.bin", &content);
         a.write("dir/disk.img", &content);
         for what in ["video.bin", "dir"] {
-            let v = send(&a, &[what, "laptop"]).ok();
+            let v = a.send(&[what, "laptop"]).ok();
             assert!(v["bytes_sent"].as_u64().unwrap() < 500_000, "{v}");
         }
-        assert!(std::fs::read(inbox(&b).join(format!("video ({round}).bin"))).unwrap() == content);
-        assert!(std::fs::read(inbox(&b).join(format!("dir ({round})/disk.img"))).unwrap() == content);
+        assert!(std::fs::read(b.inbox().join(format!("video ({round}).bin"))).unwrap() == content);
+        assert!(std::fs::read(b.inbox().join(format!("dir ({round})/disk.img"))).unwrap() == content);
     }
-    assert!(std::fs::read(inbox(&b).join("video.bin")).unwrap() == first);
+    assert!(std::fs::read(b.inbox().join("video.bin")).unwrap() == first);
 }
 
 #[test]
@@ -236,7 +240,7 @@ fn interrupted_folder_of_small_files_continues() {
         a.write(&format!("many/d{}/f{i}.txt", i % 30), format!("file {i}"));
     }
     let mut child = a.command(&a.root(), &["send", "many", "laptop"]).stderr(std::process::Stdio::null()).spawn().unwrap();
-    let tree = inbox(&b).join(".agentsend/staging/tree");
+    let tree = b.inbox().join(".agentsend/staging/tree");
     let stored = || std::fs::read_dir(&tree).into_iter().flatten().flatten().map(|e| files(&e.path()).len()).sum::<usize>();
     while stored() < 200 {
         assert!(child.try_wait().unwrap().is_none(), "finished too soon");
@@ -246,7 +250,7 @@ fn interrupted_folder_of_small_files_continues() {
     assert_eq!(child.wait().unwrap().code(), Some(8));
     assert!(names(&b).is_empty(), "an unfinished folder is visible");
     b.receive();
-    send(&a, &["many", "laptop"]).ok();
-    assert_eq!(files(&inbox(&b).join("many")), files(&a.at("many")));
+    a.send(&["many", "laptop"]).ok();
+    assert_eq!(files(&b.inbox().join("many")), files(&a.at("many")));
     assert_eq!(names(&b), ["many"]);
 }

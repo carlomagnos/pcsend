@@ -120,7 +120,7 @@ pub fn serve(config: &Config) -> Result<()> {
                     .into_iter()
                     .find(|p| p.fingerprint == conn.peer_fingerprint)
                     .ok_or_else(|| Error::new(Kind::NotPaired, "unknown PC"))?;
-                crate::server::handle(&mut conn, &config, &peer).map(|_| peer.name)
+                crate::send::handle(&mut conn, &config, &peer).map(|_| peer.name)
             })();
             match result {
                 Ok(name) => log(&config, &format!("{name} at {addr}: ok")),
@@ -179,7 +179,7 @@ pub fn stop(config: &Config) -> Result<bool> {
         }
         std::thread::sleep(Duration::from_millis(50));
     }
-    err(Kind::Busy, "a sync is still running. The receiver will stop when it finishes")
+    err(Kind::Busy, "something is still arriving. The receiver will stop when it finishes")
 }
 
 fn powershell(script: &str) -> Option<String> {
@@ -206,7 +206,7 @@ pub fn warnings() -> Vec<String> {
     let public = "(Get-NetConnectionProfile | Where-Object { $_.NetworkCategory -eq 'Public' -and $_.InterfaceAlias -notmatch 'vEthernet|Tailscale' }).InterfaceAlias -join ', '";
     if let Some(names) = powershell(public).filter(|n| !n.is_empty()) {
         list.push(format!(
-            "{names} is marked as a Public network, so LAN syncs to this PC are blocked. If you trust it, set it to Private in Windows Settings > Network & internet"
+            "{names} is marked as a Public network, so other PCs on it cannot send to this one. If you trust it, set it to Private in Windows Settings > Network & internet"
         ));
     }
     list
@@ -315,7 +315,7 @@ pub fn starts_at_login() -> bool {
     schtasks(&["/query", "/tn", TASK])
 }
 
-pub fn check_root(path: &Path) -> Result<std::path::PathBuf> {
+pub fn check_folder(path: &Path) -> Result<std::path::PathBuf> {
     let full = std::path::absolute(path).context("cannot find the folder")?;
     if !full.is_dir() {
         return err(Kind::Usage, format!("{} is not a folder", full.display()));

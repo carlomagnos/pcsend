@@ -1,7 +1,6 @@
 //! Rules for paths and names that arrive from another PC.
 
 use crate::error::{Kind, Result, err};
-use std::path::{Path, PathBuf};
 
 /// Checks one file or folder name.
 pub fn check_name(name: &str) -> Result<()> {
@@ -48,24 +47,6 @@ pub fn key(rel: &str) -> String {
     rel.to_lowercase()
 }
 
-/// Joins a checked path, refusing to go through links or junctions.
-pub fn join(root: &Path, rel: &str) -> Result<PathBuf> {
-    check(rel)?;
-    let mut path = root.to_path_buf();
-    let parts: Vec<&str> = rel.split('/').collect();
-    for (i, part) in parts.iter().enumerate() {
-        path.push(part);
-        if i + 1 < parts.len() && is_link(&path) {
-            return err(Kind::Rejected, format!("{rel} goes through a link"));
-        }
-    }
-    Ok(path)
-}
-
-pub fn is_link(path: &Path) -> bool {
-    std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
-}
-
 /// True for file names that usually hold secrets.
 pub fn is_secret(rel: &str) -> bool {
     let name = rel.rsplit('/').next().unwrap_or(rel).to_lowercase();
@@ -92,20 +73,7 @@ pub fn is_secret(rel: &str) -> bool {
     names.contains(&name.as_str()) || name.rsplit_once('.').is_some_and(|(_, e)| exts.contains(&e))
 }
 
-/// `app.ts` becomes `app.from-laptop.ts`; `n` above 1 adds a number.
-pub fn conflict_name(rel: &str, pc: &str, n: usize) -> String {
-    let (dir, name) = match rel.rsplit_once('/') {
-        Some((d, n)) => (format!("{d}/"), n),
-        None => (String::new(), rel),
-    };
-    let num = if n > 1 { format!("-{n}") } else { String::new() };
-    match name.rsplit_once('.') {
-        Some((stem, ext)) if !stem.is_empty() => format!("{dir}{stem}.from-{pc}{num}.{ext}"),
-        _ => format!("{dir}{name}.from-{pc}{num}"),
-    }
-}
-
-/// Reduces a PC name to characters that are safe in file and branch names.
+/// Reduces a PC name to characters that are safe in commands and file names.
 pub fn clean_pc_name(name: &str) -> String {
     let s: String = name.to_lowercase().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).take(40).collect();
     let s = s.trim_matches('-').to_string();
@@ -165,12 +133,5 @@ mod tests {
         for p in [".env.example", ".env.local.sample", ".envrc.md", "env.ts", "monkey.ts", "a.pub"] {
             assert!(!is_secret(p), "{p}");
         }
-    }
-
-    #[test]
-    fn names_conflict_copies() {
-        assert_eq!(conflict_name("src/app.ts", "pc", 1), "src/app.from-pc.ts");
-        assert_eq!(conflict_name(".gitignore", "pc", 2), ".gitignore.from-pc-2");
-        assert_eq!(conflict_name("Makefile", "pc", 1), "Makefile.from-pc");
     }
 }
