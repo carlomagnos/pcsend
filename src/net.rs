@@ -311,7 +311,12 @@ pub fn main_addresses() -> Vec<Ipv4Addr> {
 }
 
 pub fn no_discovery() -> bool {
-    std::env::var_os("PCSEND_NO_DISCOVERY").is_some()
+    cfg!(test) || std::env::var_os("PCSEND_NO_DISCOVERY").is_some()
+}
+
+/// Tests stay inside this PC, so no firewall has a reason to ask about them.
+pub fn local_only() -> bool {
+    cfg!(test) || std::env::var_os("PCSEND_LOCAL_ONLY").is_some()
 }
 
 fn mdns() -> Option<ServiceDaemon> {
@@ -478,8 +483,7 @@ pub fn dial(config: &Config, id: &Identity, peer: &Peer, address: Option<&str>) 
 }
 
 pub fn listen(port: u16) -> Result<std::net::TcpListener> {
-    // Tests stay inside this PC, so no firewall has a reason to ask about them.
-    let on = if std::env::var_os("PCSEND_LOCAL_ONLY").is_some() { "127.0.0.1" } else { "0.0.0.0" };
+    let on = if local_only() { "127.0.0.1" } else { "0.0.0.0" };
     std::net::TcpListener::bind((on, port)).map_err(|e| Error::new(Kind::Setup, format!("cannot listen on port {port}: {e}")))
 }
 

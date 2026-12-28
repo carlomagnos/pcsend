@@ -717,8 +717,13 @@ fn put(inbox: &Path, ready: &Path, item: &Item) -> Result<PathBuf> {
         std::fs::create_dir_all(ready).context(FAILED)?;
         item.empty.iter().try_for_each(|d| std::fs::create_dir_all(ready.join(d))).context(FAILED)?;
     }
+    place(inbox, ready, &item.name, item.folder)
+}
+
+/// Moves a file or folder into the inbox under the first free name.
+pub fn place(inbox: &Path, ready: &Path, name: &str, folder: bool) -> Result<PathBuf> {
     for n in 1.. {
-        let to = inbox.join(numbered(&item.name, item.folder, n));
+        let to = inbox.join(numbered(name, folder, n));
         if std::fs::symlink_metadata(&to).is_ok() {
             continue;
         }
@@ -732,7 +737,7 @@ fn put(inbox: &Path, ready: &Path, item: &Item) -> Result<PathBuf> {
     unreachable!("every number is tried")
 }
 
-fn hide(path: &Path) {
+pub fn hide(path: &Path) {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_HIDDEN, SetFileAttributesW};
     let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();

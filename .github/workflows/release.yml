@@ -23,9 +23,9 @@ jobs:
         if: github.ref_type == 'tag'
         shell: pwsh
         run: |
-          $version = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages[0].version
+          $version = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages.Where({ $_.name -eq 'pcsend' }).version
           if ("v$version" -ne $env:GITHUB_REF_NAME) { throw "Cargo.toml says $version" }
-      - run: cargo test --locked
+      - run: cargo test --workspace --locked
       - run: cargo build --release --locked
       - name: Package
         shell: pwsh

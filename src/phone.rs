@@ -1,0 +1,562 @@
+//! Serves a page to phones, which pair with the code and send files to the inbox.
+//!
+//! The page comes over plain HTTP, because a browser would warn about a
+//! certificate this PC made itself. `pcsend_phone` encrypts everything after that.
+
+use crate::config::{Config, random_hex};
+use crate::error::{Context, Error, Kind, Result};
+use crate::look::Meter;
+use crate::pair::Code;
+use crate::{files, net, paths, send, transfer};
+use pcsend_phone::{HEAD, Pending, SESSION, Session, answer};
+use std::collections::{HashMap, HashSet};
+use std::fs::File;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{IpAddr, Ipv4Addr, TcpStream};
+use std::os::windows::fs::FileExt;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+const PAGE: &str = include_str!("../phone/page.html");
+const SCRIPT: &str = include_str!("../phone/page.js");
+/// Made from `phone/src` with `phone/build.ps1`.
+const WASM: &[u8] = include_bytes!("../phone/page.wasm");
+
+/// The same as in `page.js`.
+const PIECE: u64 = 2 << 20;
+const MAX_CONNECTIONS: usize = 48;
+const MAX_PHONES: usize = 16;
+const HEADERS: &str = "Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\n\
+    Content-Security-Policy: default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'unsafe-inline'; connect-src 'self'; \
+    img-src blob:; media-src blob:; frame-ancestors 'none'; base-uri 'none'; form-action 'none'\r\n";
+
+type Id = [u8; SESSION];
+/// Status and message for the page. It asks for a new code after 401.
+type Reply = std::result::Result<Vec<u8>, (u16, String)>;
+
+struct Upload {
+    name: String,
+    path: PathBuf,
+    file: Arc<File>,
+    modified: u64,
+    pieces: HashSet<u64>,
+    meter: Meter,
+}
+
+struct Phone {
+    name: String,
+    session: Session,
+    seen: Instant,
+    uploads: HashMap<u32, Upload>,
+    finished: HashSet<u32>,
+}
+
+#[derive(Default)]
+struct State {
+    code: Option<Arc<Code>>,
+    waiting: HashMap<Id, (Pending, Arc<Code>)>,
+    phones: HashMap<Id, Phone>,
+}
+
+struct Server {
+    config: Config,
+    name: String,
+    port: u16,
+    state: Mutex<State>,
+    connected: Box<dyn Fn(&str) + Send + Sync>,
+}
+
+/// Phones stay connected until this program ends.
+pub struct Phones {
+    server: Arc<Server>,
+    pub link: String,
+}
+
+/// What the app shows about a phone.
+pub struct View {
+    pub name: String,
+    /// Phones pause a page when the screen is off.
+    pub away: bool,
+    pub arrived: usize,
+    /// Name, percent and speed of what is arriving.
+    pub now: Option<(String, u64, Option<u64>)>,
+}
+
+fn random<const N: usize>() -> [u8; N] {
+    let mut b = [0; N];
+    getrandom::fill(&mut b).expect("Windows random generator failed");
+    b
+}
+
+fn no(status: u16, why: impl Into<String>) -> (u16, String) {
+    (status, why.into())
+}
+
+/// A phone has names that Windows does not allow. They are changed instead of refused.
+fn safe_name(name: &str) -> String {
+    let bad = |c: char| c.is_control() || r#"/\:*?"<>|"#.contains(c);
+    let name: String = name.chars().map(|c| if bad(c) { '_' } else { c }).take(120).collect();
+    let name = name.trim().trim_end_matches(['.', ' ']).to_string();
+    if paths::check_name(&name).is_ok() { name } else { format!("file {name}").trim().replace("file .", "file ") }
+}
+
+fn device(agent: &str) -> &'static str {
+    let known = [("iPhone", "iPhone"), ("iPad", "iPad"), ("Android", "Android"), ("Macintosh", "Mac"), ("Windows", "PC browser")];
+    known.iter().find(|(part, _)| agent.contains(part)).map_or("Browser", |(_, name)| name)
+}
+
+impl Phones {
+    /// `connected` is called with the name of each phone that pairs.
+    pub fn start(config: &Config, connected: impl Fn(&str) + Send + Sync + 'static) -> Result<Phones> {
+        let port = std::env::var("PCSEND_PHONE_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(47812);
+        Phones::on(config, port, connected)
+    }
+
+    fn on(config: &Config, port: u16, connected: impl Fn(&str) + Send + Sync + 'static) -> Result<Phones> {
+        let listener = net::listen(port)?;
+        let port = listener.local_addr().context("cannot listen for phones")?.port();
+        let ip = if net::local_only() { Ipv4Addr::LOCALHOST } else { *net::main_addresses().first().unwrap_or(&Ipv4Addr::LOCALHOST) };
+        let server = Arc::new(Server {
+            config: config.clone(),
+            name: config.name()?,
+            port,
+            state: Mutex::default(),
+            connected: Box::new(connected),
+        });
+        // Only one program can have the port, so nobody is using what is left here.
+        let _ = std::fs::remove_dir_all(server.folder()?);
+        let phones = Phones { server: server.clone(), link: format!("{ip}:{port}") };
+        std::thread::spawn(move || {
+            let open = Arc::new(AtomicUsize::new(0));
+            loop {
+                let Ok((sock, addr)) = listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(25));
+                    continue;
+                };
+                if !net::allowed(addr.ip()) || open.load(Ordering::SeqCst) >= MAX_CONNECTIONS {
+                    continue;
+                }
+                open.fetch_add(1, Ordering::SeqCst);
+                let (server, open) = (server.clone(), open.clone());
+                std::thread::spawn(move || {
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| server.talk(sock)));
+                    open.fetch_sub(1, Ordering::SeqCst);
+                });
+            }
+        });
+        Ok(phones)
+    }
+
+    /// The code that phones can enter now.
+    pub fn set_code(&self, code: Option<Arc<Code>>) {
+        let mut s = self.server.state.lock().unwrap();
+        s.waiting.clear();
+        s.code = code;
+    }
+
+    pub fn list(&self) -> Vec<View> {
+        let s = self.server.state.lock().unwrap();
+        let view = |p: &Phone| View {
+            name: p.name.clone(),
+            away: p.seen.elapsed() > Duration::from_secs(15),
+            arrived: p.finished.len(),
+            now: p.uploads.values().next().map(|u| (u.name.clone(), u.meter.percent(), u.meter.speed())),
+        };
+        let mut all: Vec<View> = s.phones.values().map(view).collect();
+        all.sort_by(|a, b| a.name.cmp(&b.name));
+        all
+    }
+}
+
+impl Server {
+    fn folder(&self) -> Result<PathBuf> {
+        Ok(self.config.inbox()?.join(".pcsend").join("phone"))
+    }
+
+    fn pair(&self, hello: &[u8]) -> Reply {
+        // Another PC's attempt can hold the code for seconds, so never wait for it with the state locked.
+        let code = self.state.lock().unwrap().code.clone();
+        let code = code.filter(|c| c.works()).ok_or_else(|| no(403, "Press p in pcsend on the PC to get a code"))?;
+        let mut s = self.state.lock().unwrap();
+        if s.waiting.len() >= 64 {
+            s.waiting.clear();
+        }
+        let (pending, mine) = answer(&code.digits, &random(), hello).ok_or_else(|| no(400, "Pairing failed. Try again"))?;
+        let id: Id = random();
+        s.waiting.insert(id, (pending, code));
+        Ok([&id[..], &mine].concat())
+    }
+
+    fn proof(&self, body: &[u8], agent: &str) -> Reply {
+        let old = || no(403, "That code has expired. Enter the new one");
+        let (id, proof) = body.split_first_chunk::<SESSION>().ok_or_else(old)?;
+        let proof: &[u8; 32] = proof.try_into().map_err(|_| old())?;
+        let (name, mine) = {
+            let (pending, code) = self.state.lock().unwrap().waiting.remove(id).ok_or_else(old)?;
+            let checked = code.attempt(|| pending.check(proof)).ok_or_else(old)?;
+            let (session, mine) = checked.ok_or_else(|| no(403, "That code is not right. Check it on the PC"))?;
+            let mut s = self.state.lock().unwrap();
+            if s.phones.len() >= MAX_PHONES {
+                // Forgets the one that has been quiet for the longest time.
+                let oldest = s.phones.iter().min_by_key(|(_, p)| p.seen).map(|(id, _)| *id);
+                oldest.and_then(|id| s.phones.remove(&id));
+            }
+            let kind = device(agent);
+            let taken = |n: &str| s.phones.values().any(|p| p.name == n);
+            let name = (1..).map(|i| if i == 1 { kind.into() } else { format!("{kind} {i}") }).find(|n| !taken(n)).expect("endless");
+            let phone = Phone { name: name.clone(), session, seen: Instant::now(), uploads: HashMap::new(), finished: HashSet::new() };
+            s.phones.insert(*id, phone);
+            (name, mine)
+        };
+        (self.connected)(&name);
+        Ok(mine.to_vec())
+    }
+
+    fn message(&self, mut body: Vec<u8>) -> Reply {
+        let gone = || no(401, "pcsend was closed on the PC. Enter the new code");
+        let id = *body.first_chunk::<SESSION>().ok_or_else(gone)?;
+        let (counter, length) = {
+            let mut s = self.state.lock().unwrap();
+            let phone = s.phones.get_mut(&id).ok_or_else(gone)?;
+            let (counter, content) = phone.session.open(&mut body).ok_or_else(gone)?;
+            phone.seen = Instant::now();
+            (counter, content.len())
+        };
+        self.act(&id, &body[HEAD..HEAD + length])?;
+        let s = self.state.lock().unwrap();
+        Ok(s.phones.get(&id).ok_or_else(gone)?.session.reply(counter, vec![]))
+    }
+
+    /// Does what a genuine message says. Doing the same twice is harmless, since answers get lost.
+    fn act(&self, id: &Id, content: &[u8]) -> std::result::Result<(), (u16, String)> {
+        let bad = || no(400, "The PC did not understand this. Load the page again");
+        let failed = |e: Error| match e.kind {
+            Kind::DiskFull => no(507, "The PC's disk is full"),
+            _ => no(500, format!("The PC cannot save this: {}", e.message)),
+        };
+        let (kind, rest) = content.split_first().ok_or_else(bad)?;
+        if *kind == 0 {
+            return Ok(());
+        }
+        let (number, rest) = rest.split_first_chunk().ok_or_else(bad)?;
+        let (value, data) = rest.split_first_chunk().ok_or_else(bad)?;
+        let (number, value) = (u32::from_le_bytes(*number), u64::from_le_bytes(*value));
+        let mut s = self.state.lock().unwrap();
+        let phone = s.phones.get_mut(id).ok_or_else(bad)?;
+        if phone.finished.contains(&number) {
+            return Ok(());
+        }
+        match kind {
+            // A new file: its size, when it was changed, and its name.
+            1 if phone.uploads.contains_key(&number) => Ok(()),
+            1 => {
+                let (modified, name) = data.split_first_chunk().ok_or_else(bad)?;
+                // The page sends one at a time, so others were given up.
+                phone.uploads.drain().for_each(|(_, u)| drop(std::fs::remove_file(u.path)));
+                let folder = self.folder().map_err(failed)?;
+                let create = std::fs::create_dir_all(&folder).context("cannot create the inbox");
+                create.map_err(failed)?;
+                send::hide(folder.parent().expect("has a parent"));
+                if transfer::free_space(&folder).is_some_and(|free| free < value.saturating_add(64 << 20)) {
+                    return Err(no(507, "The PC does not have enough space for this"));
+                }
+                let path = folder.join(random_hex(16));
+                let file = File::create_new(&path).context("cannot create a file").map_err(failed)?;
+                let mut meter = Meter::default();
+                meter.add(Instant::now(), 0, value);
+                let (name, modified) = (safe_name(&String::from_utf8_lossy(name)), u64::from_le_bytes(*modified));
+                phone.uploads.insert(number, Upload { name, path, file: file.into(), modified, pieces: HashSet::new(), meter });
+                Ok(())
+            }
+            // A piece, and where it belongs.
+            2 => {
+                let u = phone.uploads.get(&number).ok_or_else(bad)?;
+                let size = u.meter.total;
+                if value % PIECE != 0 || value >= size || data.len() as u64 != PIECE.min(size - value) {
+                    return Err(bad());
+                }
+                let file = u.file.clone();
+                drop(s);
+                let mut done = 0;
+                while done < data.len() {
+                    let n = file.seek_write(&data[done..], value + done as u64).context("cannot write").map_err(failed)?;
+                    done += n;
+                }
+                let mut s = self.state.lock().unwrap();
+                if let Some(u) = s.phones.get_mut(id).and_then(|p| p.uploads.get_mut(&number))
+                    && u.pieces.insert(value)
+                {
+                    let done = u.meter.done + data.len() as u64;
+                    u.meter.add(Instant::now(), done, size);
+                }
+                Ok(())
+            }
+            3 => {
+                let u = phone.uploads.get(&number).ok_or_else(bad)?;
+                if u.meter.done != u.meter.total {
+                    return Err(bad());
+                }
+                files::set_time(&u.path, ((u.modified / 1000) as i64, (u.modified % 1000) as u32 * 1_000_000));
+                let inbox = self.config.inbox().map_err(failed)?;
+                send::place(&inbox, &u.path, &u.name, false).map_err(failed)?;
+                phone.uploads.remove(&number);
+                phone.finished.insert(number);
+                Ok(())
+            }
+            _ => Err(bad()),
+        }
+    }
+
+    /// A small HTTP server: only what the page needs.
+    fn talk(&self, sock: TcpStream) -> std::io::Result<()> {
+        sock.set_read_timeout(Some(Duration::from_secs(60)))?;
+        sock.set_write_timeout(Some(Duration::from_secs(60)))?;
+        sock.set_nodelay(true)?;
+        let mut out = sock.try_clone()?;
+        let mut input = BufReader::with_capacity(1 << 16, sock);
+        loop {
+            let (mut lines, mut left) = (vec![], 16_384);
+            loop {
+                let mut line = String::new();
+                let n = input.by_ref().take(left).read_line(&mut line)?;
+                if !line.ends_with('\n') {
+                    return Ok(());
+                }
+                left -= n as u64;
+                if line.trim().is_empty() {
+                    break;
+                }
+                lines.push(line.trim().to_string());
+            }
+            let header = |name: &str| {
+                let named = |l: &String| l.split_once(':').filter(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, v)| v.trim().to_string());
+                lines.iter().skip(1).find_map(named)
+            };
+            let host = header("host").unwrap_or_default();
+            // Other websites cannot use a phone's browser to reach this.
+            let ours = host
+                .strip_suffix(&format!(":{}", self.port))
+                .is_some_and(|h| h.parse::<Ipv4Addr>().is_ok_and(|ip| net::allowed(IpAddr::V4(ip))));
+            let same_site = header("origin").is_none_or(|o| o == format!("http://{host}"));
+            let length = header("content-length").map_or(Some(0), |l| l.parse::<usize>().ok());
+            let Some(length) = length.filter(|n| *n <= PIECE as usize + 4096) else { return Ok(()) };
+            if header("transfer-encoding").is_some() {
+                return Ok(());
+            }
+            let mut body = vec![0; length];
+            input.read_exact(&mut body)?;
+            let first = lines.first().cloned().unwrap_or_default();
+            let mut words = first.split(' ');
+            let mut kind = "application/octet-stream";
+            let reply = match (words.next().unwrap_or(""), words.next().unwrap_or("")) {
+                _ if !ours || !same_site => Err(no(403, "Not allowed")),
+                ("GET", "/") => {
+                    kind = "text/html; charset=utf-8";
+                    Ok(PAGE.replace("{{name}}", &self.name).into_bytes())
+                }
+                ("GET", "/page.js") => {
+                    kind = "text/javascript; charset=utf-8";
+                    Ok(SCRIPT.into())
+                }
+                ("GET", "/page.wasm") => Ok(WASM.into()),
+                ("POST", "/pair") => self.pair(&body),
+                ("POST", "/proof") => self.proof(&body, &header("user-agent").unwrap_or_default()),
+                ("POST", "/message") => self.message(body),
+                _ => Err(no(404, "Not found")),
+            };
+            let (status, data) = match reply {
+                Ok(data) => (200, data),
+                Err((status, why)) => {
+                    kind = "text/plain; charset=utf-8";
+                    (status, why.into_bytes())
+                }
+            };
+            let head = format!("HTTP/1.1 {status} -\r\nContent-Type: {kind}\r\nContent-Length: {}\r\n{HEADERS}\r\n", data.len());
+            out.write_all(&[head.as_bytes(), &data].concat())?;
+        }
+    }
+}
+
+/// The link as a QR code. Each character is two dots, one above the other.
+pub fn qr(link: &str) -> Vec<String> {
+    let Ok(code) = qrcode::QrCode::with_error_correction_level(format!("http://{link}"), qrcode::EcLevel::L) else { return vec![] };
+    let (w, dots) = (code.width() as i32, code.to_colors());
+    let dark = |x: i32, y: i32| (0..w).contains(&x) && (0..w).contains(&y) && dots[(y * w + x) as usize] == qrcode::Color::Dark;
+    let dot = |x, y| match (dark(x, y), dark(x, y + 1)) {
+        (true, true) => '█',
+        (true, false) => '▀',
+        (false, true) => '▄',
+        _ => ' ',
+    };
+    (-2..w + 2).step_by(2).map(|y| (-2..w + 2).map(|x| dot(x, y)).collect()).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pcsend_phone::{COUNTER, TAG};
+
+    struct Browser {
+        port: u16,
+        phone: Option<pcsend_phone::Phone>,
+        id: Id,
+    }
+
+    fn post(port: u16, path: &str, extra: &str, body: &[u8]) -> (u16, Vec<u8>) {
+        let mut sock = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let head = format!(
+            "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nUser-Agent: Mozilla (iPhone)\r\n{extra}Content-Length: {}\r\n\r\n",
+            body.len()
+        );
+        sock.write_all(&[head.as_bytes(), body].concat()).unwrap();
+        let mut input = BufReader::new(sock);
+        let (mut status, mut length) = (0, 0);
+        loop {
+            let mut line = String::new();
+            input.read_line(&mut line).unwrap();
+            if let Some(s) = line.strip_prefix("HTTP/1.1 ") {
+                status = s[..3].parse().unwrap();
+            }
+            if let Some(n) = line.strip_prefix("Content-Length: ") {
+                length = n.trim().parse().unwrap();
+            }
+            if line.trim().is_empty() {
+                break;
+            }
+        }
+        let mut body = vec![0; length];
+        input.read_exact(&mut body).unwrap();
+        (status, body)
+    }
+
+    impl Browser {
+        fn pair(port: u16, code: &str) -> (Browser, u16) {
+            let (mut phone, hello) = pcsend_phone::Phone::start(code, &random());
+            let (status, reply) = post(port, "/pair", "", &hello);
+            if status != 200 {
+                return (Browser { port, phone: None, id: [0; SESSION] }, status);
+            }
+            let (id, theirs) = reply.split_first_chunk().unwrap();
+            let proof = phone.finish(theirs).unwrap();
+            let (status, mine) = post(port, "/proof", "", &[&id[..], &proof].concat());
+            assert!(status != 200 || phone.check(&mine.try_into().unwrap()));
+            (Browser { port, phone: Some(phone), id: *id }, status)
+        }
+
+        fn request(&mut self, content: &[u8]) -> Vec<u8> {
+            let mut r = [&self.id[..], &[0; COUNTER], content, &[0; TAG]].concat();
+            self.phone.as_mut().unwrap().seal(&mut r).unwrap();
+            r
+        }
+
+        fn say(&mut self, kind: u8, number: u32, value: u64, data: &[u8]) -> u16 {
+            let r = self.request(&[&[kind][..], &number.to_le_bytes(), &value.to_le_bytes(), data].concat());
+            post(self.port, "/message", "", &r).0
+        }
+
+        fn send(&mut self, number: u32, name: &str, data: &[u8]) {
+            assert_eq!(self.say(1, number, data.len() as u64, &[&1_600_000_000_000u64.to_le_bytes()[..], name.as_bytes()].concat()), 200);
+            for (i, piece) in data.chunks(PIECE as usize).enumerate().rev() {
+                assert_eq!(self.say(2, number, i as u64 * PIECE, piece), 200);
+            }
+            assert_eq!(self.say(3, number, 0, b""), 200);
+        }
+    }
+
+    fn start() -> (tempfile::TempDir, Phones, u16, PathBuf, Arc<Code>) {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config { home: dir.path().into() };
+        let inbox = dir.path().join("inbox");
+        let settings = crate::config::Settings { inbox: Some(inbox.clone()), ..Default::default() };
+        config.save_settings(&settings).unwrap();
+        // Any free port.
+        let phones = Phones::on(&config, 0, |_| {}).unwrap();
+        let code = Arc::new(Code::new());
+        phones.set_code(Some(code.clone()));
+        let port = phones.server.port;
+        (dir, phones, port, inbox, code)
+    }
+
+    #[test]
+    fn a_phone_sends_files_to_the_inbox() {
+        let (_dir, phones, port, inbox, code) = start();
+        let (mut b, status) = Browser::pair(port, &code.digits);
+        assert_eq!((status, phones.list()[0].name.as_str()), (200, "iPhone"));
+        let large: Vec<u8> = (0..PIECE as usize * 2 + 5).map(|i| (i * 7 / 3) as u8).collect();
+        b.send(1, "IMG_1.mov", &large);
+        b.send(2, "IMG_1.mov", b"another");
+        b.send(3, "../../a:b?.txt", b"");
+        assert_eq!(std::fs::read(inbox.join("IMG_1.mov")).unwrap(), large);
+        assert_eq!(std::fs::read(inbox.join("IMG_1 (2).mov")).unwrap(), b"another");
+        assert!(inbox.join(".._.._a_b_.txt").exists());
+        let time = std::fs::metadata(inbox.join("IMG_1.mov")).unwrap().modified().unwrap();
+        assert_eq!(time.duration_since(std::time::UNIX_EPOCH).unwrap().as_secs(), 1_600_000_000);
+        // Finishing twice, because an answer was lost, does not save it twice.
+        assert_eq!(b.say(3, 1, 0, b""), 200);
+        assert_eq!(phones.list()[0].arrived, 3);
+        assert!(!inbox.join("IMG_1 (3).mov").exists());
+    }
+
+    #[test]
+    fn codes_work_once_and_allow_three_tries() {
+        let (_dir, phones, port, _, code) = start();
+        assert_eq!(Browser::pair(port, &code.digits).1, 200);
+        assert_eq!(Browser::pair(port, &code.digits).1, 403, "used");
+        let code = Arc::new(Code::new());
+        phones.set_code(Some(code.clone()));
+        let wrong = if code.digits == "000000" { "111111" } else { "000000" };
+        (0..3).for_each(|_| assert_eq!(Browser::pair(port, wrong).1, 403));
+        assert_eq!(Browser::pair(port, &code.digits).1, 403, "too many tries");
+        phones.set_code(None);
+        assert_eq!(Browser::pair(port, &code.digits).1, 403, "no code");
+        assert_eq!(phones.list().len(), 1);
+    }
+
+    #[test]
+    fn strange_requests_change_nothing() {
+        let (_dir, _phones, port, inbox, code) = start();
+        let (mut b, _) = Browser::pair(port, &code.digits);
+        let begin = |b: &mut Browser, size: u64| b.say(1, 1, size, &[&[0; 8][..], b"x.txt"].concat());
+        assert_eq!(begin(&mut b, u64::MAX), 507);
+        assert_eq!(begin(&mut b, 5), 200);
+        assert_eq!(b.say(2, 1, 1, b"abcd"), 400, "not where a piece starts");
+        assert_eq!(b.say(2, 1, 0, b"abc"), 400, "too short");
+        assert_eq!(b.say(2, 1, PIECE, b"abcde"), 400, "after the end");
+        assert_eq!(b.say(2, 9, 0, b"abcde"), 400, "unknown file");
+        assert_eq!(b.say(3, 1, 0, b""), 400, "not complete");
+        assert_eq!(b.say(7, 1, 0, b""), 400);
+        // Replayed and changed messages.
+        let r = b.request(&[0]);
+        assert_eq!(post(port, "/message", "", &r).0, 200);
+        assert_eq!(post(port, "/message", "", &r).0, 401);
+        assert_eq!(post(port, "/message", "", &[1; 200]).0, 401);
+        assert_eq!(post(port, "/message", "", b"").0, 401);
+        // Another website.
+        assert_eq!(post(port, "/pair", "Origin: http://example.com\r\n", b"x").0, 403);
+        assert!(!inbox.join("x.txt").exists());
+    }
+
+    #[test]
+    fn names_are_made_safe() {
+        for (name, safe) in [
+            ("a.txt", "a.txt"),
+            ("a/b\\c.txt", "a_b_c.txt"),
+            ("  x. ", "x"),
+            ("", "file"),
+            ("CON.txt", "file CON.txt"),
+            (".pcsend", "file pcsend"),
+        ] {
+            assert_eq!(safe_name(name), safe);
+            assert!(paths::check_name(&safe_name(name)).is_ok(), "{name}");
+        }
+        assert!(paths::check_name(&safe_name(&"😀".repeat(300))).is_ok());
+    }
+
+    #[test]
+    fn the_qr_code_is_square() {
+        let q = qr("192.168.100.100:47812");
+        assert!(q.len() == 15 && q.iter().all(|l| l.chars().count() == 29), "{} x {}", q[0].chars().count(), q.len());
+    }
+}

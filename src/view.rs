@@ -1,6 +1,6 @@
 //! Draws the app. Uses the terminal's own colors, so it fits light and dark themes.
 
-use crate::app::{App, Enter, Online, Screen, Sending, Tone};
+use crate::app::{App, Online, Pairing, Screen, Sending, Tone};
 use crate::error::{Error, Kind};
 use crate::look::{self, DONE, OFF, ON, ago, plural, size};
 use crate::picker::{Picker, is_path};
@@ -141,9 +141,7 @@ pub fn draw(f: &mut Frame, app: &App) {
         Screen::Sending(s) => sending(app, s, width),
         Screen::Done(o, time) => done(o, *time, width, room),
         Screen::Failed { to, files, error } => failed(to, files, error, width),
-        Screen::PairHow(row) => pair_how(*row, width),
-        Screen::ShowCode { code, left } => show_code(app, code.as_deref(), *left, width),
-        Screen::EnterCode(e) => enter_code(app, e, width),
+        Screen::Pair(p) => pair(app, p, width, room),
         Screen::Settings { row, busy } => settings(app, *row, *busy, width),
     };
     let line = |n: u16| Rect { y: area.y + n, height: 1, ..area };
@@ -180,15 +178,19 @@ fn home(app: &App, width: usize, room: usize) -> (Lines, Keys) {
     let mut t: Lines = vec![];
     if !app.files.is_empty() {
         t.push(title(cut(&format!("Send {} to", what(&app.files)), width)));
-    } else if app.pcs.is_empty() {
+    } else if app.pcs.is_empty() && app.phones.is_empty() {
         t.push(title("Welcome"));
-        t.extend(wrapped("Open pcsend on your other PC too, then pair them once. After that you can send files both ways.", width, DIM));
+        t.extend(wrapped(
+            "Send files between your phone and PCs. Pair a phone by scanning a code, or open pcsend on another PC.",
+            width,
+            DIM,
+        ));
     } else {
-        t.push(title("Your PCs"));
+        t.push(title(if app.phones.is_empty() { "Your PCs" } else { "Connected" }));
     }
     t.push(Line::default());
     // The receiving line and the inbox stay visible with many PCs.
-    let most = (room.saturating_sub(9)).max(2);
+    let most = (room.saturating_sub(9 + app.phones.len())).max(2);
     let first = (app.row + 1).saturating_sub(most);
     for (i, pc) in app.pcs.iter().enumerate().skip(first).take(most) {
         let (dot, state) = match pc.online {
@@ -205,14 +207,32 @@ fn home(app: &App, width: usize, room: usize) -> (Lines, Keys) {
         line.spans.insert(1, dot);
         t.push(line);
     }
+    for p in &app.phones {
+        let (dot, state) = match (&p.now, p.away) {
+            (Some((name, percent, speed)), false) => {
+                let speed = speed.map(|s| format!("   {}/s", size(s))).unwrap_or_default();
+                (ON.fg(ACCENT), format!("{}   {percent:>3}%{speed}", cut(name, width / 3)).into())
+            }
+            (Some((_, percent, _)), true) => (OFF.fg(Color::Yellow), dim(format!("paused at {percent}%. Unlock it to continue"))),
+            (None, true) => (dim(OFF), dim("asleep")),
+            (None, false) if p.arrived == 0 => (ON.fg(Color::Green), dim("connected")),
+            (None, false) => (ON.fg(Color::Green), dim(format!("{} arrived", plural(p.arrived, "file")))),
+        };
+        let mut line = sides("    ".into(), &p.name, Style::new(), vec![state], width);
+        line.spans.splice(0..1, ["  ".into(), dot, " ".into()]);
+        t.push(line);
+    }
     let pair = app.row >= app.pcs.len();
-    let text = if app.pcs.is_empty() { "Pair a PC" } else { "Pair another PC" };
+    let text = if app.pcs.is_empty() { "Pair a phone or PC" } else { "Pair another phone or PC" };
     t.push(vec![marker(pair), dim("+ "), Span::styled(text, row_style(pair))].into());
 
     t.extend([Line::default(), sides("Inbox".bold(), "", DIM, vec![dim(cut_start(&short(&app.inbox), width.saturating_sub(10)))], width)]);
     let state = match (app.receiving, app.arriving) {
         (None, _) => Line::default(),
         (_, true) => vec![ON.fg(ACCENT), " Something is arriving".into()].into(),
+        (Some(false), _) if !app.phones.is_empty() => {
+            vec![ON.fg(Color::Green), dim(" Phones can send. To receive from PCs too, press s")].into()
+        }
         (Some(false), _) => vec![OFF.fg(Color::Yellow), " Not receiving. Press s to turn it on".into()].into(),
         _ if app.setup.as_ref().is_some_and(|s| !s.warnings.is_empty()) => {
             vec![ON.fg(Color::Yellow), " Receiving, but something may block it. See settings".into()].into()
@@ -222,7 +242,7 @@ fn home(app: &App, width: usize, room: usize) -> (Lines, Keys) {
     t.push(state);
     let left = room.saturating_sub(t.len());
     match app.arrivals.as_deref() {
-        Some([]) => t.push(Line::styled("  Files that other PCs send appear here", DIM)),
+        Some([]) => t.push(Line::styled("  Files that arrive appear here", DIM)),
         Some(all) => t.extend(all.iter().take(left).map(|a| {
             let size = if a.folder { "folder".into() } else { size(a.size) };
             sides("  ".into(), &a.name, Style::new(), vec![dim(format!("{size:>9}  {:>12}", ago(a.when)))], width)
@@ -400,90 +420,104 @@ fn failed(to: &str, files: &[PathBuf], e: &Error, width: usize) -> (Lines, Keys)
     (t, keys(&[("Enter", "try again"), ("Esc", "back")]))
 }
 
-fn pair_how(row: usize, width: usize) -> (Lines, Keys) {
-    let mut t =
-        vec![title("Pair two PCs"), Line::styled(cut("Show a code on one PC, and enter it on the other.", width), DIM), Line::default()];
-    for (i, text) in ["Show a code on this PC", "Enter the code from the other PC"].into_iter().enumerate() {
-        t.push(vec![marker(i == row), Span::styled(text, row_style(i == row))].into());
-    }
-    (t, keys(&[("Enter", "choose"), ("Esc", "back")]))
-}
-
-/// Five rows of blocks, large enough to read from across the desk.
+/// The code as blocks, the same shapes as on the phone. Each character is two dots, one above the other.
 fn big(code: &str) -> Vec<String> {
-    const DIGITS: [[u8; 5]; 10] = [
-        [7, 5, 5, 5, 7],
-        [2, 6, 2, 2, 7],
-        [7, 1, 7, 4, 7],
-        [7, 1, 7, 1, 7],
-        [5, 5, 7, 1, 1],
-        [7, 4, 7, 1, 7],
-        [7, 4, 7, 5, 7],
-        [7, 1, 1, 1, 1],
-        [7, 5, 7, 5, 7],
-        [7, 5, 7, 1, 7],
+    const DIGITS: [[u8; 6]; 10] = [
+        [7, 5, 5, 5, 7, 0],
+        [2, 6, 2, 2, 7, 0],
+        [7, 1, 7, 4, 7, 0],
+        [7, 1, 7, 1, 7, 0],
+        [5, 5, 7, 1, 1, 0],
+        [7, 4, 7, 1, 7, 0],
+        [7, 4, 7, 5, 7, 0],
+        [7, 1, 1, 1, 1, 0],
+        [7, 5, 7, 5, 7, 0],
+        [7, 5, 7, 1, 7, 0],
     ];
+    let digits: Vec<usize> = code.chars().filter_map(|c| c.to_digit(10)).map(|d| d as usize).collect();
     let row = |r: usize| {
         let mut line = String::new();
-        for (i, d) in code.chars().filter_map(|c| c.to_digit(10)).enumerate() {
-            line += if i == 3 { "    " } else { "" };
-            (0..3).rev().for_each(|bit| line += if DIGITS[d as usize][r] >> bit & 1 == 1 { "██" } else { "  " });
-            line += "  ";
+        for (i, d) in digits.iter().enumerate() {
+            line += ["", "  ", "  ", "    ", "  ", "  "][i % 6];
+            for bit in (0..3).rev() {
+                let on = |r: usize| DIGITS[*d][r] >> bit & 1 == 1;
+                let c = match (on(r * 2), on(r * 2 + 1)) {
+                    (true, true) => '█',
+                    (true, false) => '▀',
+                    (false, true) => '▄',
+                    _ => ' ',
+                };
+                line.extend([c, c]);
+            }
         }
         line
     };
-    (0..5).map(row).collect()
+    (0..3).map(row).collect()
 }
 
-fn show_code(app: &App, code: Option<&str>, left: Duration, width: usize) -> (Lines, Keys) {
-    let mut t = vec![title("Enter this code on the other PC"), Line::default()];
-    let Some(code) = code else {
-        t.push(moving(app, width.min(46)));
-        return (t, keys(&[("Esc", "cancel")]));
-    };
-    let blocks = big(code);
-    if blocks[0].width() <= width {
-        t.extend(blocks.into_iter().map(|l| Line::from(l.fg(ACCENT))));
-    } else {
-        t.push(Line::from(format!("{} {}", &code[..3], &code[3..]).fg(ACCENT).bold()));
-    }
-    let secs = left.as_secs();
-    t.extend([Line::default(), Line::from(format!("Waiting for the other PC   {}:{:02}", secs / 60, secs % 60)), Line::default()]);
-    t.extend(wrapped("There, open pcsend and choose Pair, then Enter the code.", width, DIM));
-    let ips: Vec<String> = crate::net::main_addresses().iter().map(ToString::to_string).collect();
-    if !ips.is_empty() {
-        t.extend(wrapped(&format!("If it does not find this PC, it can use the address {}", ips.join(" or ")), width, DIM));
-    }
-    (t, keys(&[("Esc", "cancel")]))
-}
+fn pair(app: &App, p: &Pairing, width: usize, room: usize) -> (Lines, Keys) {
+    let side = p.qr.first().map_or(0, |l| l.width());
+    let with_qr = side > 0 && width >= side + 3 + 42 && room > p.qr.len();
+    let wide = if with_qr { width - side - 3 } else { width };
 
-fn enter_code(app: &App, e: &Enter, width: usize) -> (Lines, Keys) {
-    let mut t = vec![title("Enter the code from the other PC"), Line::default()];
-    let mut boxes = vec![];
-    for i in 0..6 {
-        if i == 3 {
-            boxes.push("  ".into());
+    let mut t: Lines = vec![];
+    if let Some(code) = &p.code {
+        let blocks = big(code);
+        if blocks[0].width() <= wide {
+            t.extend(blocks.into_iter().map(|l| Line::from(l.fg(ACCENT))));
+        } else {
+            t.push(Line::from(format!("{} {}", &code[..3], &code[3..]).fg(ACCENT).bold()));
         }
-        boxes.push(match e.code.chars().nth(i) {
-            Some(c) => format!(" {c} ").fg(ACCENT).bold(),
-            None if i == e.code.len() && !e.at_address && !e.busy => " _ ".fg(ACCENT),
-            None => dim(" _ "),
+        let secs = p.left.as_secs();
+        t.extend([Line::styled(format!("New code in {}:{:02}", secs / 60, secs % 60), DIM), Line::default()]);
+    }
+    if let Some(link) = &p.link {
+        let how = if with_qr { "Scan the QR code, or open" } else { "Open this, then enter the code" };
+        t.push(vec!["Phone  ".bold(), how.into()].into());
+        t.extend([vec!["       ".into(), link.clone().fg(ACCENT)].into(), Line::default()]);
+        t.push(vec!["PC     ".bold(), "Open pcsend, press ".into(), "p".bold(), ", type the code".into()].into());
+        t.push(Line::default());
+    }
+    // Entering the code of another PC, on the same screen.
+    let mut slots = vec!["Or type the other PC's code  ".into()];
+    for i in 0..6 {
+        slots.push(match p.typed.chars().nth(i) {
+            Some(c) => c.to_string().fg(ACCENT).bold(),
+            None if i == p.typed.len() && !p.at_address => "_".fg(ACCENT),
+            None => dim("_"),
         });
+        slots.push(if i == 2 { "  " } else { " " }.into());
     }
-    t.extend([boxes.into(), Line::default()]);
-    if e.at_address || !e.address.is_empty() {
-        let cursor = if e.at_address { "▌".fg(ACCENT) } else { "".into() };
-        t.extend([vec![dim("IP address  "), e.address.clone().into(), cursor].into(), Line::default()]);
+    t.push(slots.into());
+    if p.at_address || !p.address.is_empty() {
+        let cursor = if p.at_address { "▌".fg(ACCENT) } else { "".into() };
+        t.push(vec!["at IP address  ".into(), p.address.clone().fg(ACCENT), cursor].into());
     }
-    if e.busy {
-        t.extend([moving(app, width.min(46)), Line::default(), Line::styled("Looking for the other PC", DIM)]);
-    } else if let Some(p) = &e.problem {
-        t.extend(wrapped(p, width, Style::new().fg(Color::Red)));
+    if p.busy {
+        t.extend([moving(app, wide.min(40)), Line::styled("Looking for the other PC", DIM)]);
+    } else if let Some(problem) = &p.problem {
+        t.extend(wrapped(problem, wide, Style::new().fg(Color::Red)));
+    }
+
+    let mut all = vec![title("Pair a phone or PC"), Line::default()];
+    if with_qr {
+        // Black on white in every theme, so cameras can read it.
+        let paper = Style::new().fg(Color::Rgb(0, 0, 0)).bg(Color::Rgb(255, 255, 255));
+        for i in 0..p.qr.len().max(t.len()) {
+            let left = p.qr.get(i).map_or(" ".repeat(side).into(), |l| Span::styled(l.clone(), paper));
+            let mut line = vec![left, "   ".into()];
+            line.extend(t.get(i).cloned().unwrap_or_default().spans);
+            all.push(line.into());
+        }
     } else {
-        t.extend(wrapped("On the other PC, open pcsend, choose Pair, then Show a code.", width, DIM));
+        all.extend(t);
+        if side > 0 && all.len() < room {
+            all.push(Line::styled("Make this window bigger to see a QR code", DIM));
+        }
     }
-    let tab = if e.at_address { "back to the code" } else { "use an IP address" };
-    (t, if e.busy { keys(&[("Esc", "cancel")]) } else { keys(&[("Tab", tab), ("Esc", "cancel")]) })
+    let tab = if p.at_address { "back to the code" } else { "use an IP address" };
+    let back = if p.typed.is_empty() || p.busy { "back" } else { "clear" };
+    (all, if p.busy { keys(&[("Esc", back)]) } else { keys(&[("0-9", "enter a code"), ("Tab", tab), ("Esc", back)]) })
 }
 
 fn settings(app: &App, row: usize, busy: Option<&'static str>, width: usize) -> (Lines, Keys) {
@@ -595,9 +629,14 @@ mod tests {
         let mut typed = Picker::new("laptop", Some(files.into()));
         typed.paste("nothing like this");
         let failed = |kind, text: &str| Screen::Failed { to: "laptop".into(), files: vec!["a.zip".into()], error: Error::new(kind, text) };
-        let enter = |code: &str, address: &str, busy, problem: Option<&str>| {
-            Screen::EnterCode(Enter {
-                code: code.into(),
+        let pair = |typed: &str, address: &str, busy, problem: Option<&str>| {
+            let link = "192.168.1.20:47812".to_string();
+            Screen::Pair(Pairing {
+                code: Some("482913".into()),
+                left: Duration::from_secs(107),
+                qr: crate::phone::qr(&link),
+                link: Some(link),
+                typed: typed.into(),
                 address: address.into(),
                 at_address: false,
                 busy,
@@ -629,12 +668,10 @@ mod tests {
             ("done many", Screen::Done(outcome((0..60).map(|i| saved(&format!("file {i}"), "x", true)).collect()), Duration::ZERO)),
             ("offline", failed(Kind::DeviceOffline, "laptop did not answer")),
             ("disk full", failed(Kind::DiskFull, "laptop: not enough disk space there: 1200 MB needed")),
-            ("pair", Screen::PairHow(0)),
-            ("code soon", Screen::ShowCode { code: None, left: Duration::ZERO }),
-            ("code", Screen::ShowCode { code: Some("482913".into()), left: Duration::from_secs(107) }),
-            ("enter", enter("482", "", false, None)),
-            ("enter busy", enter("482913", "192.168.1.20", true, None)),
-            ("enter wrong", enter("", "", false, Some("That code is not right. Check it on the other PC"))),
+            ("pair", pair("", "", false, None)),
+            ("pair typing", pair("77", "", false, None)),
+            ("pair busy", pair("771204", "192.168.1.30", true, None)),
+            ("pair wrong", pair("", "", false, Some("No other PC is showing a code. If one is, press Tab and type its IP address"))),
             ("settings", Screen::Settings { row: 1, busy: None }),
             ("settings busy", Screen::Settings { row: 0, busy: Some("Starting") }),
         ]
@@ -691,6 +728,34 @@ mod tests {
         a.row = 25;
         let shown = text(&a, 80, 24);
         assert!(shown.contains("› ○ pc-33") && shown.contains("Not receiving"), "{shown}");
+    }
+
+    #[test]
+    fn phones_show_what_arrives() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = app(dir.path());
+        let phone = |name: &str, away, arrived, now| crate::phone::View { name: name.into(), away, arrived, now };
+        a.phones = vec![
+            phone("iPhone", false, 3, Some(("IMG_2042.mov".into(), 62, Some(9_500_000)))),
+            phone("iPhone 2", true, 0, Some(("IMG_1.mov".into(), 40, None))),
+            phone("iPad", false, 1, None),
+        ];
+        let shown = text(&a, 80, 24);
+        for part in ["● iPhone ", "IMG_2042.mov    62%   9.5 MB/s", "paused at 40%", "1 file arrived"] {
+            assert!(shown.contains(part), "{part}:\n{shown}");
+        }
+    }
+
+    #[test]
+    fn the_whole_qr_code_fits_a_normal_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = app(dir.path());
+        let link = "192.168.100.100:47812".to_string();
+        let qr = crate::phone::qr(&link);
+        a.screen = Screen::Pair(Pairing { code: Some("482913".into()), qr: qr.clone(), link: Some(link), ..Default::default() });
+        let shown = text(&a, 80, 24);
+        assert!(qr.iter().all(|l| shown.contains(l.trim_end())), "{shown}");
+        assert!(shown.contains("192.168.100.100:47812") && shown.contains("type the code"), "{shown}");
     }
 
     #[test]

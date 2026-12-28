@@ -11,7 +11,6 @@ use crate::tls::{self, Trust};
 use serde::{Deserialize, Serialize};
 use spake2::{Ed25519Group, Identity as SpakeId, Password, Spake2};
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
@@ -47,10 +46,35 @@ fn lifetime() -> Duration {
     Duration::from_secs(secs.unwrap_or(120).min(120))
 }
 
-pub fn new_code() -> String {
-    let mut b = [0u8; 8];
-    getrandom::fill(&mut b).expect("Windows random generator failed");
-    format!("{:06}", u64::from_le_bytes(b) % 1_000_000)
+/// A code that is shown to pair with, by a PC or a phone. It works once and allows three tries.
+pub struct Code {
+    pub digits: String,
+    /// Tries that are left.
+    tries: Mutex<u32>,
+}
+
+impl Code {
+    pub fn new() -> Code {
+        let mut b = [0u8; 8];
+        getrandom::fill(&mut b).expect("Windows random generator failed");
+        Code { digits: format!("{:06}", u64::from_le_bytes(b) % 1_000_000), tries: Mutex::new(MAX_ATTEMPTS) }
+    }
+
+    pub fn works(&self) -> bool {
+        *self.tries.lock().unwrap() > 0
+    }
+
+    /// Runs one attempt, which returns something if the code was right. `None` if no tries are left.
+    /// They run one at a time, so the limit cannot be raced.
+    pub fn attempt<T>(&self, check: impl FnOnce() -> Option<T>) -> Option<Option<T>> {
+        let mut tries = self.tries.lock().unwrap();
+        if *tries == 0 {
+            return None;
+        }
+        let result = check();
+        *tries = if result.is_some() { 0 } else { *tries - 1 };
+        Some(result)
+    }
 }
 
 fn mac(key: &[u8], role: &str, binding: &[u8; 32]) -> blake3::Hash {
@@ -79,57 +103,52 @@ fn save(config: &Config, fingerprint: &str, name: &str, addresses: Vec<String>) 
     })
 }
 
-fn answer(conn: &mut Conn, config: &Config, id: &Identity, code: &str, wrong: &AtomicU32, one: &Mutex<()>) -> Result<Peer> {
+fn answer(conn: &mut Conn, config: &Config, id: &Identity, code: &Code) -> Result<Peer> {
     conn.set_timeout(Some(lifetime()))?;
     conn.send(&Hello { name: config.name()? })?;
     let Start(theirs) = conn.recv()?;
-    // One guess at a time, so the attempt limit cannot be raced.
-    let _guard = one.lock().unwrap();
-    if wrong.load(Ordering::SeqCst) >= MAX_ATTEMPTS {
-        return err(Kind::Pairing, "too many wrong codes");
-    }
-    conn.set_timeout(Some(Duration::from_secs(5)))?;
-    let (state, mine) = Spake2::<Ed25519Group>::start_b(
-        &Password::new(code),
-        &SpakeId::new(conn.peer_fingerprint.as_bytes()),
-        &SpakeId::new(id.fingerprint.as_bytes()),
-    );
-    conn.send(&Start(mine))?;
-    let confirm: Confirm = conn.recv()?;
-    let ok = state.finish(&theirs).is_ok_and(|key| {
-        let good = mac(&key, "enter", &conn.binding) == blake3::Hash::from(confirm.mac);
-        good && {
-            let reply = Confirm {
-                mac: *mac(&key, "show", &conn.binding).as_bytes(),
-                name: config.name().unwrap_or_default(),
-                addresses: my_addresses(config).unwrap_or_default(),
-            };
-            conn.send(&Verdict::Paired(reply)).is_ok()
+    let mut talk = || {
+        conn.set_timeout(Some(Duration::from_secs(5))).ok()?;
+        let (state, mine) = Spake2::<Ed25519Group>::start_b(
+            &Password::new(&code.digits),
+            &SpakeId::new(conn.peer_fingerprint.as_bytes()),
+            &SpakeId::new(id.fingerprint.as_bytes()),
+        );
+        conn.send(&Start(mine)).ok()?;
+        let confirm: Confirm = conn.recv().ok()?;
+        let key = state.finish(&theirs).ok()?;
+        if mac(&key, "enter", &conn.binding) != blake3::Hash::from(confirm.mac) {
+            return None;
         }
-    });
-    if !ok {
-        wrong.fetch_add(1, Ordering::SeqCst);
-        let _ = conn.send(&Verdict::WrongCode);
-        conn.linger();
-        return err(Kind::Pairing, "wrong code");
+        let reply = Confirm {
+            mac: *mac(&key, "show", &conn.binding).as_bytes(),
+            name: config.name().unwrap_or_default(),
+            addresses: my_addresses(config).unwrap_or_default(),
+        };
+        conn.send(&Verdict::Paired(reply)).ok()?;
+        Some(confirm)
+    };
+    match code.attempt(&mut talk) {
+        None => err(Kind::Pairing, "too many wrong codes"),
+        Some(Some(confirm)) => save(config, &conn.peer_fingerprint, &confirm.name, confirm.addresses),
+        Some(None) => {
+            let _ = conn.send(&Verdict::WrongCode);
+            conn.linger();
+            err(Kind::Pairing, "wrong code")
+        }
     }
-    save(config, &conn.peer_fingerprint, &confirm.name, confirm.addresses)
 }
 
-/// Shows a code through `show` and waits for the other PC to enter it.
+/// Waits for another PC to enter the code.
 /// `wait` gets the time left again and again, and ends the wait by returning false.
-pub fn host(config: &Config, show: impl FnOnce(&str), mut wait: impl FnMut(Duration) -> bool) -> Result<Peer> {
+pub fn host(config: &Config, code: &Arc<Code>, mut wait: impl FnMut(Duration) -> bool) -> Result<Peer> {
     let id = Arc::new(config.identity()?);
     let tls = tls::server(&id, Trust::Anyone)?;
     let listener = net::listen(port())?;
     listener.set_nonblocking(true).map_err(|e| Error::new(Kind::Setup, e.to_string()))?;
     let _announcement = net::announce(PAIR_SERVICE, &random_hex(8), &config.name()?, port());
-    let code = new_code();
-    show(&code);
 
     let (tx, rx) = mpsc::channel();
-    let wrong = Arc::new(AtomicU32::new(0));
-    let one = Arc::new(Mutex::new(()));
     let end = Instant::now() + lifetime();
     let mut open = 0;
     while let Some(left) = end.checked_duration_since(Instant::now()) {
@@ -142,10 +161,9 @@ pub fn host(config: &Config, show: impl FnOnce(&str), mut wait: impl FnMut(Durat
         {
             open += 1;
             let (tx, tls, id, code) = (tx.clone(), tls.clone(), id.clone(), code.clone());
-            let (wrong, one) = (wrong.clone(), one.clone());
             let config = Config { home: config.home.clone() };
             std::thread::spawn(move || {
-                let result = Conn::accept(sock, tls).and_then(|mut c| answer(&mut c, &config, &id, &code, &wrong, &one));
+                let result = Conn::accept(sock, tls).and_then(|mut c| answer(&mut c, &config, &id, &code));
                 let _ = tx.send(result);
             });
         }
@@ -154,7 +172,7 @@ pub fn host(config: &Config, show: impl FnOnce(&str), mut wait: impl FnMut(Durat
             Ok(Err(_)) => open -= 1,
             Err(_) => {}
         }
-        if wrong.load(Ordering::SeqCst) >= MAX_ATTEMPTS {
+        if open == 0 && !code.works() {
             return err(Kind::Pairing, "3 wrong codes were entered. Run `pcsend pair` again for a new code");
         }
     }
@@ -185,8 +203,8 @@ pub fn join(config: &Config, code: &str, address: Option<&str>, with: Option<&st
         conn.set_timeout(Some(Duration::from_secs(10)))?;
         let Ok(hello) = conn.recv::<Hello>() else { continue };
         let name = crate::paths::clean_pc_name(&hello.name);
-        // One PC can answer on several addresses.
-        if hosts.iter().all(|(_, c)| c.peer_fingerprint != conn.peer_fingerprint) {
+        // One PC can answer on several addresses. This one may be showing a code too.
+        if conn.peer_fingerprint != id.fingerprint && hosts.iter().all(|(_, c)| c.peer_fingerprint != conn.peer_fingerprint) {
             hosts.push((name, conn));
         }
     }

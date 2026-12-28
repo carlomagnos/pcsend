@@ -12,6 +12,7 @@ mod menu;
 mod net;
 mod pair;
 mod paths;
+mod phone;
 mod picker;
 mod proto;
 mod send;

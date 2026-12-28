@@ -1,6 +1,6 @@
 # pcsend
 
-Send files and folders between your Windows PCs with one command, over your local network or Tailscale. No cloud, no account, no size limit.
+Send files from your phone to your PC, and between your Windows PCs, over your local network or Tailscale. No cloud, no account, no size limit.
 
 ```console
 > send photo.jpg laptop
@@ -10,7 +10,8 @@ Sent 1 file (2.5 MB) to laptop over lan in 0.1 s.
 
 - **No clicking accept.** Files go straight to the other PC's inbox. Nothing there is ever replaced.
 - **Fast.** Files that are already there are not sent again. If a large file changed, only the changed parts are sent.
-- **Private.** Everything is encrypted, and only PCs you paired can connect.
+- **No app on the phone.** Scan a QR code, type the code from the PC, and choose photos or files.
+- **Private.** Everything you send is encrypted, and only phones and PCs you paired can send.
 - **Reliable.** Every file is checked on arrival, and interrupted transfers continue where they stopped.
 - **An app in your terminal.** Run `pcsend` to pair, choose files and watch progress without typing commands.
 - **Made for scripts and AI agents.** Commands ask no questions, can print JSON, and have clear exit codes.
@@ -34,12 +35,20 @@ cargo install --git https://github.com/carlomagnos/pcsend
 Run `pcsend` without a command on both PCs:
 
 1. Press `s`, choose **Firewall and start at login**, and approve it. Do this on each PC that receives.
-2. Choose **Pair a PC**. Show a code on one PC and enter it on the other.
+2. Press `p` on both. Type the code that one shows on the other.
 3. Choose a PC, then the files. Type to filter, press `Space` to select several, or drop files on the window.
 
 The keys you can use are always at the bottom. `send photo.jpg`, without a PC, opens the app to choose one.
 
 Everything can also be done with commands, as shown below.
+
+## Send from a phone
+
+1. In the app, press `p`. It shows a code, a QR code and a link.
+2. On the phone, scan the QR code or open the link, and type the code.
+3. Choose photos, videos or files. They arrive in the PC's inbox.
+
+The phone must be on the same network as the PC, or on your Tailscale. It stays connected until you close pcsend, and then needs a new code. Keep the page open while it sends. If the phone locks, the transfer continues when you unlock it.
 
 ## Set up once
 
@@ -92,7 +101,8 @@ pcsend pair --remove laptop      # stop trusting a PC
 - Each PC has its own key, stored with Windows DPAPI. Both sides must present a key saved during pairing, over TLS 1.3.
 - The pairing code works once, for 2 minutes and 3 attempts. It is never sent, and SPAKE2 keeps it from being guessed offline.
 - Only local network and Tailscale addresses can connect.
-- A paired PC can add files to your inbox, so only pair PCs you control. It cannot write anywhere else, or change files that are already there.
+- The phone page opens without HTTPS, because a browser would warn about a certificate your PC made itself. The page encrypts everything it sends with a key that both sides make from the code. Someone who can change traffic on your Wi-Fi could still replace the page itself, so use Tailscale on networks you do not trust.
+- A paired phone or PC can add files to your inbox, so only pair devices you control. It cannot write anywhere else, or change files that are already there.
 - Received files are never run.
 
 Found a security problem? Please report it privately through the repo's Security tab.
@@ -111,8 +121,9 @@ Settings and logs are in `%USERPROFILE%\.pcsend`.
 ## Development
 
 ```powershell
-cargo test
-cargo clippy --all-targets
+cargo test --workspace
+cargo clippy --workspace --all-targets
+./phone/build.ps1    # only after changing phone/src
 ```
 
 The tests simulate two PCs with separate settings on one machine. [docs/design.md](docs/design.md) explains how it works, and [docs/two-pc-test.md](docs/two-pc-test.md) covers what only real PCs can prove.

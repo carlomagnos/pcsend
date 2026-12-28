@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#063b45">
+<title>Send to {{name}}</title>
+<style>
+  :root {
+    --deep: #063b45; --cyan: #4fe3ea; --mist: #e4f1f2; --paper: #f7fbfb; --ink: #0a2b32; --quiet: #4c6c72; --well: #dbe8ea; --bad: #b42318;
+    --font: ui-rounded, "SF Pro Rounded", "Google Sans", "Segoe UI Variable Display", system-ui, sans-serif;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --paper: #04262d; --ink: #e4f1f2; --quiet: #93b4b9; --well: #0c3e48; --bad: #ff9c8f; }
+  }
+  * { box-sizing: border-box; }
+  html { background: var(--paper); -webkit-text-size-adjust: 100%; }
+  html.pairing { background: var(--deep); }
+  body { margin: 0; color: var(--ink); font: 500 1.0625rem/1.45 var(--font); }
+  h1, p, ul { margin: 0; padding: 0; }
+  h1 { font-weight: 700; font-size: clamp(1.75rem, 8vw, 2.5rem); line-height: 1.12; letter-spacing: -.015em; text-wrap: balance; overflow-wrap: anywhere; }
+  h1:focus { outline: none; }
+  button { font: inherit; color: inherit; background: none; border: 0; cursor: pointer; }
+  [hidden] { display: none !important; }
+  .heard { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+
+  #pair {
+    min-height: 100svh; background: var(--deep); color: var(--mist); display: flex; flex-direction: column;
+    padding: calc(env(safe-area-inset-top) + 13svh) 1.5rem 1.5rem;
+  }
+  #pair > * { width: 100%; max-width: 27rem; margin-inline: auto; }
+  .code { position: relative; display: block; margin-top: 2.75rem; }
+  .code input { position: absolute; inset: -1rem 0; width: 100%; opacity: 0; font-size: 1rem; border: 0; }
+  .digits { display: grid; grid-template-columns: repeat(3, 1fr) .35fr repeat(3, 1fr); gap: clamp(.5rem, 2.6vw, .85rem); }
+  .digit { aspect-ratio: 3 / 5; }
+  .digit svg { display: block; width: 100%; height: 100%; }
+  .digit rect { fill: var(--cyan); opacity: 0; }
+  .digit rect.on { opacity: 1; }
+  .digit rect.rest { opacity: .3; }
+  .code input:focus ~ .digits .next rect.rest { opacity: 1; }
+  .working .digit rect.on { animation: work 1s steps(2) infinite; }
+  @keyframes work { 50% { opacity: .45; } }
+  #hint { margin-top: 2rem; min-height: 3em; }
+  #hint.bad { color: #ffb8ae; }
+
+  #send { min-height: 100svh; max-width: 44rem; margin: 0 auto; padding: calc(env(safe-area-inset-top) + 1.75rem) 1.25rem calc(env(safe-area-inset-bottom) + 7.5rem); }
+  #note { margin-top: .5rem; color: var(--quiet); font-variant-numeric: tabular-nums; min-height: 1.45em; }
+  #list { list-style: none; margin-top: 1.5rem; display: grid; grid-template-columns: repeat(auto-fill, minmax(6.5rem, 1fr)); gap: .375rem; }
+  .item { position: relative; aspect-ratio: 1; overflow: hidden; border-radius: .5rem; background: var(--well); }
+  .item canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
+  canvas.grey { filter: grayscale(1); opacity: .32; }
+  .color { clip-path: inset(calc(100% - var(--part, 0%)) 0 0 0); transition: clip-path .25s linear; }
+  .plain .grey, .plain .color { position: absolute; inset: 0; }
+  .plain .color { background: var(--cyan); color: #04262d; }
+  .kind { position: absolute; inset: .55rem .55rem auto; font-weight: 700; font-size: 1.375rem; line-height: 1; }
+  .name { position: absolute; inset: auto .55rem .5rem; font-size: .8125rem; line-height: 1.25; max-height: 2.5em; overflow: hidden; overflow-wrap: anywhere; }
+  .percent { position: absolute; inset: auto 0 .4rem .55rem; font-weight: 700; font-size: 1.375rem; line-height: 1; color: #fff; text-shadow: 0 0 .5rem #000a; font-variant-numeric: tabular-nums; }
+  .plain .percent { display: none; }
+  .again { position: absolute; inset: 0; width: 100%; padding: .55rem; background: var(--paper); box-shadow: inset 0 0 0 2px var(--bad); border-radius: .5rem; color: var(--bad); font-size: .8125rem; line-height: 1.25; text-align: left; overflow: hidden; }
+  .again b { display: block; text-decoration: underline; text-underline-offset: .15em; }
+  .bar { position: fixed; inset: auto 0 0; padding: 1rem 1.25rem calc(env(safe-area-inset-bottom) + 1rem); background: linear-gradient(transparent, var(--paper) 1.25rem); }
+  .bar input { position: absolute; width: 1px; height: 1px; opacity: 0; }
+  .bar label { display: block; max-width: 41.5rem; margin: 0 auto; padding: 1.05rem; border-radius: 1.1rem; background: var(--deep); color: #fff; font-weight: 700; font-size: 1.125rem; text-align: center; cursor: pointer; }
+  .bar label:active { transform: scale(.985); }
+  .empty .bar { inset: 0; display: flex; align-items: flex-end; pointer-events: none; background: none; }
+  .empty .bar label { width: 100%; pointer-events: auto; }
+  .drop .bar label, .bar input:focus-visible + label, .again:focus-visible { outline: 3px solid var(--cyan); outline-offset: 3px; }
+  @media (prefers-color-scheme: dark) { .bar label { background: var(--cyan); color: #04262d; } }
+  @media (prefers-reduced-motion: reduce) { * { animation: none !important; transition: none !important; } }
+  @media (max-height: 30rem) { #pair { padding-top: 1.5rem; } .code { margin-top: 1.25rem; max-width: 16rem !important; } }
+</style>
+<main>
+  <section id="pair">
+    <h1>Type the code from {{name}}</h1>
+    <label class="code">
+      <span class="heard">6-digit code</span>
+      <input id="code" inputmode="numeric" pattern="[0-9]*" autocomplete="off" maxlength="6" aria-describedby="hint" autofocus>
+      <span class="digits" id="digits" aria-hidden="true"></span>
+    </label>
+    <p id="hint" role="status">It is next to the QR code on the PC.</p>
+  </section>
+  <section id="send" class="empty" hidden>
+    <h1 id="title" tabindex="-1">Send to {{name}}</h1>
+    <p id="note">Photos, videos and files go straight to the PC.</p>
+    <p id="heard" class="heard" role="status"></p>
+    <ul id="list"></ul>
+    <div class="bar">
+      <input id="files" type="file" multiple>
+      <label for="files" id="choose">Choose photos or files</label>
+    </div>
+  </section>
+</main>
+<script src="/page.js"></script>
+</html>

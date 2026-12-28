@@ -323,27 +323,27 @@ fn run_pair(config: &Config, a: PairArgs, json: bool) -> Result<Output> {
 fn host(config: &Config, json: bool) -> Result<crate::config::Peer> {
     let live = !json && look::colors() && std::io::stderr().is_terminal();
     let mut shown = u64::MAX;
-    let result = pair::host(
-        config,
-        |code| {
-            let mut out = std::io::stdout();
+    let code = std::sync::Arc::new(pair::Code::new());
+    let mut out = std::io::stdout();
+    let mut announced = false;
+    let result = pair::host(config, &code, |left| {
+        // The first call comes when it is ready.
+        if !std::mem::replace(&mut announced, true) {
             let _ = if json {
-                writeln!(out, "{}", json!({"event": "code", "code": code, "expires_seconds": 120}))
+                writeln!(out, "{}", json!({"event": "code", "code": code.digits, "expires_seconds": 120}))
             } else {
-                let command = paint(Paint::Accent, format!("pcsend pair {code}"));
+                let command = paint(Paint::Accent, format!("pcsend pair {}", code.digits));
                 let wait = if live { "" } else { "\nWaiting up to 2 minutes..." };
-                writeln!(out, "Code: {}\nOn the other PC, run: {command}{wait}", paint(Paint::Bold, code))
+                writeln!(out, "Code: {}\nOn the other PC, run: {command}{wait}", paint(Paint::Bold, &code.digits))
             };
             let _ = out.flush();
-        },
-        |left| {
-            if live && left.as_secs() != shown {
-                shown = left.as_secs();
-                eprint!("\rWaiting  {}:{:02}\x1b[K", shown / 60, shown % 60);
-            }
-            true
-        },
-    );
+        }
+        if live && left.as_secs() != shown {
+            shown = left.as_secs();
+            eprint!("\rWaiting  {}:{:02}\x1b[K", shown / 60, shown % 60);
+        }
+        true
+    });
     if live {
         eprint!("\r\x1b[K");
     }

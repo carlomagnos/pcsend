@@ -8,7 +8,7 @@ use crate::error::{Error, Kind, Result, err};
 use crate::look::{self, Meter};
 use crate::picker::{Pick, Picker};
 use crate::send::Outcome;
-use crate::{menu, net, pair, send, service, staging, view};
+use crate::{menu, net, pair, phone, send, service, staging, view};
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -59,9 +59,12 @@ pub enum Msg {
     Setup(Setup),
     Progress(u64, u64, u64),
     Sent(u64, Result<Outcome>),
-    Code(u64, String),
     Waiting(u64, Duration),
+    /// Another PC entered the code shown here, or nobody did.
     Paired(u64, Result<Peer>),
+    /// The code of another PC was entered here.
+    Joined(u64, Result<Peer>),
+    Phone(String),
     Changed(Result<&'static str>),
 }
 
@@ -80,9 +83,16 @@ pub struct Sending {
     pub stopping: bool,
 }
 
+/// The Pair screen shows a code for others, and takes the code of another PC.
 #[derive(Default)]
-pub struct Enter {
-    pub code: String,
+pub struct Pairing {
+    pub code: Option<String>,
+    pub left: Duration,
+    /// Address of the page for phones, and the same as a QR code.
+    pub link: Option<String>,
+    pub qr: Vec<String>,
+    /// What was typed here.
+    pub typed: String,
     pub address: String,
     /// The address is being typed, not the code.
     pub at_address: bool,
@@ -97,9 +107,7 @@ pub enum Screen {
     Sending(Sending),
     Done(Outcome, Duration),
     Failed { to: String, files: Vec<PathBuf>, error: Error },
-    PairHow(usize),
-    ShowCode { code: Option<String>, left: Duration },
-    EnterCode(Enter),
+    Pair(Pairing),
     Settings { row: usize, busy: Option<&'static str> },
 }
 
@@ -111,6 +119,9 @@ pub struct App {
     pub screen: Screen,
     pub row: usize,
     pub pcs: Vec<Pc>,
+    /// Starts when something is paired for the first time.
+    server: Option<phone::Phones>,
+    pub phones: Vec<phone::View>,
     /// Files from the command line that still need a PC.
     pub files: Vec<PathBuf>,
     pub receiving: Option<bool>,
@@ -124,6 +135,8 @@ pub struct App {
     checked: Option<Instant>,
     job: u64,
     stop: Arc<AtomicBool>,
+    /// Already warned that closing stops a phone.
+    sure: bool,
     pub quit: bool,
 }
 
@@ -159,6 +172,8 @@ impl App {
             tx,
             screen: Screen::Home,
             row: 0,
+            server: None,
+            phones: vec![],
             files,
             receiving: None,
             arriving: false,
@@ -170,6 +185,7 @@ impl App {
             checked: None,
             job: 0,
             stop: Arc::default(),
+            sure: false,
             quit: false,
         })
     }
@@ -194,6 +210,9 @@ impl App {
 
     fn home(&mut self) {
         self.next_job();
+        if let Some(s) = &self.server {
+            s.set_code(None);
+        }
         self.screen = Screen::Home;
         self.checked = None;
     }
@@ -221,6 +240,8 @@ impl App {
         if self.notice.as_ref().is_some_and(|(_, _, at)| at.elapsed() > Duration::from_secs(8)) {
             self.notice = None;
         }
+        self.phones = self.server.as_ref().map(phone::Phones::list).unwrap_or_default();
+        self.sure &= self.phones.iter().any(|p| p.now.is_some());
         let idle = matches!(self.screen, Screen::Home | Screen::Pick(_));
         if idle && self.checked.is_none_or(|t| t.elapsed() > Duration::from_secs(20)) {
             self.check_pcs();
@@ -270,38 +291,45 @@ impl App {
                     Err(error) => self.screen = Screen::Failed { to: s.to, files: s.files, error },
                 }
             }
-            Msg::Code(job, new) if job == self.job => {
-                if let Screen::ShowCode { code, .. } = &mut self.screen {
-                    *code = Some(new);
-                }
-            }
             Msg::Waiting(job, new) if job == self.job => {
-                if let Screen::ShowCode { left, .. } = &mut self.screen {
-                    *left = new;
+                if let Screen::Pair(p) = &mut self.screen {
+                    p.left = new;
                 }
             }
-            Msg::Paired(job, result) if job == self.job => match (result, &mut self.screen) {
-                (Ok(peer), _) => {
-                    self.home();
-                    self.say(Tone::Good, format!("Paired with {}. You can send files both ways", peer.name));
+            Msg::Paired(job, Ok(peer)) | Msg::Joined(job, Ok(peer)) if job == self.job => {
+                self.home();
+                self.say(Tone::Good, format!("Paired with {}. You can send files both ways", peer.name));
+            }
+            Msg::Paired(job, Err(e)) if job == self.job => {
+                if e.kind == Kind::Pairing {
+                    // It expired or was tried too often.
+                    self.new_code();
+                } else if let Screen::Pair(p) = &mut self.screen {
+                    (p.code, p.problem) = (None, Some(e.message));
+                    if let Some(s) = &self.server {
+                        s.set_code(None);
+                    }
                 }
-                (Err(e), Screen::EnterCode(enter)) => {
-                    (enter.busy, enter.code) = (false, String::new());
-                    enter.problem = Some(match e.kind {
-                        Kind::DeviceOffline if enter.address.is_empty() => {
-                            "No PC showing a code was found. If it is showing one, press Tab and type its IP address".into()
+            }
+            Msg::Joined(job, Err(e)) if job == self.job => {
+                if let Screen::Pair(p) = &mut self.screen {
+                    (p.busy, p.typed) = (false, String::new());
+                    p.problem = Some(match e.kind {
+                        Kind::DeviceOffline if p.address.is_empty() => {
+                            "No other PC is showing a code. If one is, press Tab and type its IP address".into()
                         }
-                        Kind::DeviceOffline => format!("Nothing answered at {}", enter.address),
+                        Kind::DeviceOffline => format!("Nothing answered at {}", p.address),
                         Kind::Pairing if e.message == "wrong code" => "That code is not right. Check it on the other PC".into(),
                         _ => e.message,
                     });
                 }
-                (Err(e), _) => {
+            }
+            Msg::Phone(name) => {
+                if matches!(self.screen, Screen::Pair(_)) {
                     self.home();
-                    let text = if e.message.contains("wrong codes") { "Pairing ended after 3 wrong codes".into() } else { e.message };
-                    self.say(Tone::Bad, text);
                 }
-            },
+                self.say(Tone::Good, format!("{name} connected. Choose what to send on it"));
+            }
             Msg::Changed(result) => {
                 if let Screen::Settings { busy, .. } = &mut self.screen {
                     *busy = None;
@@ -312,7 +340,7 @@ impl App {
                 }
                 self.check_setup();
             }
-            Msg::Progress(..) | Msg::Sent(..) | Msg::Code(..) | Msg::Waiting(..) | Msg::Paired(..) => {}
+            Msg::Progress(..) | Msg::Sent(..) | Msg::Waiting(..) | Msg::Paired(..) | Msg::Joined(..) => {}
         }
     }
 
@@ -337,13 +365,46 @@ impl App {
         });
     }
 
-    fn show_code(&mut self) {
+    /// Closing forgets the phones, so it asks once while one is sending.
+    fn close(&mut self) {
+        let sending = self.phones.iter().find(|p| p.now.is_some()).map(|p| p.name.clone());
+        match sending {
+            Some(name) if !std::mem::replace(&mut self.sure, true) => {
+                self.say(Tone::Bad, format!("{name} is still sending. Press q again to close anyway"));
+            }
+            _ => self.quit = true,
+        }
+    }
+
+    fn pair(&mut self) {
+        let mut p = Pairing::default();
+        if self.server.is_none() {
+            let tx = self.tx.clone();
+            match phone::Phones::start(&self.config, move |name| drop(tx.send(Msg::Phone(name.into())))) {
+                Ok(s) => self.server = Some(s),
+                Err(_) => p.problem = Some("Phones cannot connect. Is pcsend already open in another window?".into()),
+            }
+        }
+        if let Some(s) = &self.server {
+            (p.link, p.qr) = (Some(s.link.clone()), phone::qr(&s.link));
+        }
+        self.screen = Screen::Pair(p);
+        self.new_code();
+    }
+
+    /// Shows a new code and waits for a PC or a phone to use it. What was typed stays.
+    fn new_code(&mut self) {
+        let code = Arc::new(pair::Code::new());
         let (job, stop) = self.next_job();
-        self.screen = Screen::ShowCode { code: None, left: Duration::from_secs(120) };
+        let Screen::Pair(p) = &mut self.screen else { return };
+        // Entering a code on another PC belonged to the last job.
+        (p.code, p.left, p.busy) = (Some(code.digits.clone()), Duration::from_secs(120), false);
+        if let Some(s) = &self.server {
+            s.set_code(Some(code.clone()));
+        }
         self.spawn(move |config, tx| {
-            let show = |code: &str| drop(tx.send(Msg::Code(job, code.into())));
             let mut last = u64::MAX;
-            let result = pair::host(config, show, |left| {
+            let result = pair::host(config, &code, |left| {
                 if left.as_secs() != last {
                     last = left.as_secs();
                     let _ = tx.send(Msg::Waiting(job, left));
@@ -354,14 +415,14 @@ impl App {
         });
     }
 
-    fn enter_code(&mut self) {
-        let (job, _) = self.next_job();
-        let Screen::EnterCode(e) = &mut self.screen else { return };
-        (e.busy, e.problem) = (true, None);
-        let (code, address) = (e.code.clone(), e.address.clone());
+    fn join(&mut self) {
+        let job = self.job;
+        let Screen::Pair(p) = &mut self.screen else { return };
+        (p.busy, p.problem) = (true, None);
+        let (code, address) = (p.typed.clone(), p.address.clone());
         self.spawn(move |config, tx| {
             let address = Some(address.as_str()).filter(|a| !a.is_empty());
-            let _ = tx.send(Msg::Paired(job, pair::join(config, &code, address, None)));
+            let _ = tx.send(Msg::Joined(job, pair::join(config, &code, address, None)));
         });
     }
 
@@ -411,7 +472,7 @@ impl App {
     /// Goes on with the PC in this row, or to pairing.
     fn choose(&mut self) {
         let Some(to) = self.pcs.get(self.row).map(|p| p.peer.name.clone()) else {
-            self.screen = Screen::PairHow(0);
+            self.pair();
             return;
         };
         if self.files.is_empty() {
@@ -449,7 +510,7 @@ impl App {
                 self.row = step(self.row, self.pcs.len() + 1);
                 match k.code {
                     KeyCode::Enter => self.choose(),
-                    KeyCode::Char('p') => self.screen = Screen::PairHow(0),
+                    KeyCode::Char('p') => self.pair(),
                     KeyCode::Char('o') => self.open_inbox(),
                     KeyCode::Char('s') => self.screen = Screen::Settings { row: 0, busy: None },
                     KeyCode::Char('x') | KeyCode::Delete => {
@@ -458,7 +519,7 @@ impl App {
                         }
                     }
                     KeyCode::Esc if !self.files.is_empty() => self.files.clear(),
-                    KeyCode::Char('q') | KeyCode::Esc => self.quit = true,
+                    KeyCode::Char('q') | KeyCode::Esc => self.close(),
                     _ => {}
                 }
             }
@@ -511,39 +572,25 @@ impl App {
                 KeyCode::Char('q') => self.quit = true,
                 _ => {}
             },
-            Screen::PairHow(row) => {
-                *row = step(*row, 2);
-                match (k.code, *row) {
-                    (KeyCode::Enter, 0) => self.show_code(),
-                    (KeyCode::Enter, _) => self.screen = Screen::EnterCode(Enter::default()),
-                    (KeyCode::Esc, _) => self.screen = Screen::Home,
-                    _ => {}
-                }
-            }
-            Screen::ShowCode { .. } => {
-                if k.code == KeyCode::Esc {
-                    self.home();
-                }
-            }
-            Screen::EnterCode(e) => match k.code {
+            Screen::Pair(p) => match k.code {
+                KeyCode::Esc if !p.typed.is_empty() && !p.busy => p.typed.clear(),
                 KeyCode::Esc => self.home(),
-                _ if e.busy => {}
-                KeyCode::Tab => e.at_address = !e.at_address,
-                KeyCode::Backspace => drop(if e.at_address { e.address.pop() } else { e.code.pop() }),
-                KeyCode::Char(c) if e.at_address => {
-                    if (c.is_ascii_digit() || c == '.') && e.address.len() < 15 {
-                        e.address.push(c);
+                _ if p.busy => {}
+                KeyCode::Tab => p.at_address = !p.at_address,
+                KeyCode::Backspace => drop(if p.at_address { p.address.pop() } else { p.typed.pop() }),
+                KeyCode::Char(c) if p.at_address => {
+                    if (c.is_ascii_digit() || c == '.') && p.address.len() < 15 {
+                        p.address.push(c);
                     }
                 }
-                KeyCode::Char(c) if c.is_ascii_digit() && e.code.len() < 6 => {
-                    e.code.push(c);
-                    e.problem = None;
-                    if e.code.len() == 6 {
-                        self.enter_code();
+                KeyCode::Char(c) if c.is_ascii_digit() && p.typed.len() < 6 => {
+                    p.typed.push(c);
+                    p.problem = None;
+                    if p.typed.len() == 6 {
+                        self.join();
                     }
                 }
-                KeyCode::Enter if e.code.len() == 6 => self.enter_code(),
-                KeyCode::Enter => e.at_address = false,
+                KeyCode::Enter => p.at_address = false,
                 _ => {}
             },
             Screen::Settings { row, busy } => {
@@ -559,7 +606,7 @@ impl App {
     }
 
     fn busy(&self) -> bool {
-        matches!(&self.screen, Screen::Sending(_) | Screen::EnterCode(_) | Screen::Settings { busy: Some(_), .. })
+        matches!(&self.screen, Screen::Sending(_) | Screen::Pair(_) | Screen::Settings { busy: Some(_), .. })
     }
 
     fn percent(&self) -> Option<u64> {
@@ -667,7 +714,7 @@ mod tests {
         assert!(a.pcs.is_empty() && a.config.peers().unwrap().is_empty());
         // Only pairing is left to choose.
         press(&mut a, &[KeyCode::Char('x'), KeyCode::Down, KeyCode::Enter]);
-        assert!(matches!(a.screen, Screen::PairHow(0)));
+        assert!(matches!(&a.screen, Screen::Pair(p) if p.code.is_some()));
     }
 
     #[test]
@@ -709,15 +756,38 @@ mod tests {
     #[test]
     fn codes_take_only_digits_and_a_wrong_one_can_be_typed_again() {
         let (_dir, mut a) = app(&[]);
-        a.screen = Screen::EnterCode(Enter::default());
+        a.screen = Screen::Pair(Pairing::default());
         // An address nobody else uses, so this test never searches the network.
         press(&mut a, &[KeyCode::Tab]);
         "300.1".chars().for_each(|c| press(&mut a, &[KeyCode::Char(c)]));
         press(&mut a, &[KeyCode::Enter]);
         "4x8 2-913".chars().for_each(|c| press(&mut a, &[KeyCode::Char(c)]));
-        assert!(matches!(&a.screen, Screen::EnterCode(e) if e.busy && e.code == "482913"));
-        a.message(Msg::Paired(a.job, err(Kind::Pairing, "wrong code")));
-        assert!(matches!(&a.screen, Screen::EnterCode(e) if !e.busy && e.code.is_empty() && e.problem.is_some()));
+        assert!(matches!(&a.screen, Screen::Pair(p) if p.busy && p.typed == "482913"));
+        a.message(Msg::Joined(a.job, err(Kind::Pairing, "wrong code")));
+        assert!(matches!(&a.screen, Screen::Pair(p) if !p.busy && p.typed.is_empty() && p.problem.is_some()));
+    }
+
+    #[test]
+    fn closing_while_a_phone_sends_asks_once() {
+        let (_dir, mut a) = app(&[]);
+        a.phones = vec![phone::View { name: "iPhone".into(), away: false, arrived: 0, now: Some(("a.mov".into(), 5, None)) }];
+        press(&mut a, &[KeyCode::Char('q')]);
+        assert!(!a.quit && a.notice.is_some());
+        press(&mut a, &[KeyCode::Char('q')]);
+        assert!(a.quit);
+    }
+
+    #[test]
+    fn an_expired_code_is_replaced_and_a_used_one_closes_the_screen() {
+        let (_dir, mut a) = app(&[]);
+        a.screen = Screen::Pair(Pairing::default());
+        a.new_code();
+        press(&mut a, &[KeyCode::Char('4')]);
+        let old = a.job;
+        a.message(Msg::Paired(old, err(Kind::Pairing, "nobody entered the code in time")));
+        assert!(matches!(&a.screen, Screen::Pair(p) if p.code.is_some() && p.typed == "4") && a.job > old);
+        a.message(Msg::Phone("iPhone".into()));
+        assert!(matches!(a.screen, Screen::Home) && a.notice.as_ref().unwrap().1.starts_with("iPhone connected"));
     }
 
     #[test]
