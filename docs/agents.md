@@ -20,7 +20,7 @@ Add `--json` to any command to get one JSON object on standard output:
 
 `devices --json` lists paired PCs, and whether each one is `online`.
 
-`pair --json` is the exception to one object. It prints the code as a first JSON line, then the result.
+`pair --json` is the exception to one object. It prints the code as a first JSON line, then the result. It pairs PCs only, since a phone stays connected only while a person keeps the program open.
 
 | Exit code | Meaning | Run again? |
 |---|---|---|

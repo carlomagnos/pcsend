@@ -1,6 +1,6 @@
 # Plan: temporary pairing, and phones by QR code
 
-Status: waiting for approval. Nothing is built.
+Status: phones are done. Step 6 has its own plan, [temporary-plan.md](temporary-plan.md).
 
 ## Goal
 

@@ -3,6 +3,7 @@
 use crate::config::Config;
 use crate::error::{Error, Kind, Result, err};
 use crate::look::{self, DONE, OFF, ON, Paint, Progress, paint, plural, size};
+use crate::phone::{self, Phones};
 use crate::{app, menu, net, pair, send, service};
 use clap::{Args, Parser, Subcommand};
 use serde_json::{Value, json};
@@ -314,16 +315,34 @@ fn run_pair(config: &Config, a: PairArgs, json: bool) -> Result<Output> {
     }
     let peer = match a.code {
         Some(code) => pair::join(config, &code, a.address.as_deref(), a.with.as_deref())?,
-        None => host(config, json)?,
+        None => match host(config, json)? {
+            Paired::Pc(peer) => peer,
+            Paired::Phone(name) => return output(json!({"disconnected": name}), format!("{name} is disconnected")),
+        },
     };
     output(json!({"paired": peer.name, "id": peer.id}), format!("Paired with {}", paint(Paint::Good, &peer.name)))
 }
 
-/// Shows a code, and in a terminal also the time left.
-fn host(config: &Config, json: bool) -> Result<crate::config::Peer> {
+enum Paired {
+    Pc(crate::config::Peer),
+    /// It was connected until the person ended it.
+    Phone(String),
+}
+
+/// Shows a code. In a terminal also a QR code for phones, and the time left.
+fn host(config: &Config, json: bool) -> Result<Paired> {
+    // A phone stays connected only while this runs, so scripts pair PCs only.
+    let (tx, phone) = std::sync::mpsc::channel();
+    let phones = (!json && in_terminal()).then(|| Phones::start(config, move |name| drop(tx.send(name.to_string()))));
+    let busy = matches!(phones, Some(Err(_)));
+    let phones = phones.and_then(Result::ok);
     let live = !json && look::colors() && std::io::stderr().is_terminal();
     let mut shown = u64::MAX;
     let code = std::sync::Arc::new(pair::Code::new());
+    if let Some(p) = &phones {
+        p.set_code(Some(code.clone()));
+    }
+    let mut connected = None;
     let mut out = std::io::stdout();
     let mut announced = false;
     let result = pair::host(config, &code, |left| {
@@ -333,6 +352,19 @@ fn host(config: &Config, json: bool) -> Result<crate::config::Peer> {
                 writeln!(out, "{}", json!({"event": "code", "code": code.digits, "expires_seconds": 120}))
             } else {
                 let command = paint(Paint::Accent, format!("pcsend pair {}", code.digits));
+                if let Some(p) = &phones {
+                    let link = paint(Paint::Accent, &p.link);
+                    if look::colors() {
+                        // Black on white in every theme, so cameras can read it.
+                        let row = |l: String| format!("  \x1b[38;2;0;0;0;48;2;255;255;255m{l}\x1b[0m\n");
+                        let qr: String = phone::qr(&p.link, &code.digits).into_iter().map(row).collect();
+                        let _ = writeln!(out, "\n{qr}\nOn a phone, scan this. Or open {link} and type the code.");
+                    } else {
+                        let _ = writeln!(out, "On a phone, open {link} and type the code.");
+                    }
+                } else if busy {
+                    let _ = writeln!(out, "Phones cannot connect here, because pcsend is open in another window. Press p there.");
+                }
                 let wait = if live { "" } else { "\nWaiting up to 2 minutes..." };
                 writeln!(out, "Code: {}\nOn the other PC, run: {command}{wait}", paint(Paint::Bold, &code.digits))
             };
@@ -342,12 +374,57 @@ fn host(config: &Config, json: bool) -> Result<crate::config::Peer> {
             shown = left.as_secs();
             eprint!("\rWaiting  {}:{:02}\x1b[K", shown / 60, shown % 60);
         }
-        true
+        connected = connected.take().or_else(|| phone.try_recv().ok());
+        connected.is_none()
     });
     if live {
         eprint!("\r\x1b[K");
     }
-    result
+    let Some(phones) = phones else { return result.map(Paired::Pc) };
+    // The code is used up a moment before the phone is announced.
+    let connected = connected.or_else(|| result.is_err().then(|| phone.recv_timeout(Duration::from_millis(200)).ok())?);
+    match connected {
+        Some(name) => stay(config, &phones, name, live),
+        None => result.map(Paired::Pc),
+    }
+}
+
+/// Keeps a phone connected until the person presses Enter.
+fn stay(config: &Config, phones: &Phones, name: String, live: bool) -> Result<Paired> {
+    use ratatui::crossterm::event::{Event, KeyCode, KeyEventKind, poll, read};
+    let failed = |e: std::io::Error| Error::new(Kind::Internal, e.to_string());
+    // Keys from before belong to nothing.
+    while poll(Duration::ZERO).map_err(failed)? {
+        read().map_err(failed)?;
+    }
+    println!("{}{} is connected", dot(Paint::Good, ON), paint(Paint::Bold, &name));
+    println!("Its files arrive in {}", config.inbox()?.display());
+    println!("Keep this open. Press Enter to disconnect");
+    let (mut arrived, mut line) = (0, String::new());
+    loop {
+        let view = phones.list().into_iter().find(|p| p.name == name);
+        let count = view.as_ref().map_or(0, |v| v.arrived);
+        let now = view.and_then(|v| v.now).map_or(String::new(), |(file, percent, speed)| {
+            format!("{file}  {percent}%{}", speed.map(|s| format!("  {}/s", size(s))).unwrap_or_default())
+        });
+        if live && (count != arrived || now != line) {
+            eprint!("\r\x1b[K");
+        }
+        if count != arrived {
+            println!("{}{} arrived", dot(Paint::Good, DONE), plural(count, "file"));
+        } else if live && now != line {
+            eprint!("{}", now.chars().take(70).collect::<String>());
+        }
+        (arrived, line) = (count, now);
+        if poll(Duration::from_millis(300)).map_err(failed)?
+            && matches!(read().map_err(failed)?, Event::Key(k) if k.kind == KeyEventKind::Press && matches!(k.code, KeyCode::Enter | KeyCode::Esc))
+        {
+            if live {
+                eprint!("\r\x1b[K");
+            }
+            return Ok(Paired::Phone(name));
+        }
+    }
 }
 
 fn run_receive(config: &Config, a: ReceiveArgs) -> Result<Output> {

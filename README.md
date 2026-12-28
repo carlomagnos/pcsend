@@ -68,6 +68,8 @@ Code: 482913
 On the other PC, run: pcsend pair 482913
 ```
 
+It also shows a QR code and a link for phones. A phone stays connected until you press Enter there.
+
 If the PCs do not find each other, add `--address` with the first PC's IP address.
 
 ## Send files
