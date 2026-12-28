@@ -2,120 +2,186 @@
 <html lang="en">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="theme-color" content="#063b45">
+<meta name="color-scheme" content="light dark">
+<meta name="theme-color" content="#fff" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#000" media="(prefers-color-scheme: dark)">
 <title>Send to {{name}}</title>
 <style>
+  /* Two colors. Everything between them is the ink at a lower strength. */
   :root {
-    --deep: #063b45; --cyan: #4fe3ea; --mist: #e4f1f2; --paper: #f7fbfb; --ink: #0a2b32; --quiet: #4c6c72; --well: #dbe8ea; --bad: #b42318;
-    --font: ui-rounded, "SF Pro Rounded", "Google Sans", "Segoe UI Variable Display", system-ui, sans-serif;
+    --paper: #fff; --ink: #000;
+    --second: rgb(0 0 0 / .6); --line: rgb(0 0 0 / .12); --fill: rgb(0 0 0 / .05); --track: rgb(0 0 0 / .16); --shape: rgb(0 0 0 / .46);
+    --edge: max(1.25rem, env(safe-area-inset-left)); --edge-end: max(1.25rem, env(safe-area-inset-right));
+    --out: cubic-bezier(.25, .46, .45, .94);
+    color-scheme: light dark;
   }
   @media (prefers-color-scheme: dark) {
-    :root { --paper: #04262d; --ink: #e4f1f2; --quiet: #93b4b9; --well: #0c3e48; --bad: #ff9c8f; }
+    :root { --paper: #000; --ink: #fff; --second: rgb(255 255 255 / .64); --line: rgb(255 255 255 / .16); --fill: rgb(255 255 255 / .1); --track: rgb(255 255 255 / .24); --shape: rgb(255 255 255 / .46); }
   }
-  * { box-sizing: border-box; }
-  html { background: var(--paper); -webkit-text-size-adjust: 100%; }
-  html.pairing { background: var(--deep); }
-  body { margin: 0; color: var(--ink); font: 500 1.0625rem/1.45 var(--font); }
-  h1, p, ul { margin: 0; padding: 0; }
-  h1 { font-weight: 700; font-size: clamp(1.75rem, 8vw, 2.5rem); line-height: 1.12; letter-spacing: -.015em; text-wrap: balance; overflow-wrap: anywhere; }
-  h1:focus { outline: none; }
-  button { font: inherit; color: inherit; background: none; border: 0; cursor: pointer; }
+  @media (prefers-contrast: more) { :root { --second: var(--ink); --line: var(--ink); --track: var(--second); --shape: var(--ink); } }
+
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html { background: var(--paper); color: var(--ink); -webkit-text-size-adjust: 100%; -webkit-tap-highlight-color: transparent; }
+  body { font: 400 1.0625rem/1.4 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; -webkit-font-smoothing: antialiased; }
+  button { font: inherit; color: inherit; background: none; border: 0; cursor: pointer; touch-action: manipulation; }
+  ul { list-style: none; }
+  svg { display: block; }
   [hidden] { display: none !important; }
   .heard { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  .page { min-height: 100vh; min-height: 100svh; width: 100%; max-width: 38rem; margin-inline: auto; padding-inline: var(--edge) var(--edge-end); }
+  h1 { font-size: clamp(2rem, 1.6rem + 1.8vw, 2.5rem); font-weight: 700; line-height: 1.1; letter-spacing: -.022em; text-wrap: balance; overflow-wrap: anywhere; }
+  h1:focus { outline: none; }
+  h2 { font-size: 1.25rem; font-weight: 600; line-height: 1.25; letter-spacing: -.01em; overflow-wrap: anywhere; }
+  .quiet { color: var(--second); text-wrap: pretty; overflow-wrap: anywhere; }
+  :focus-visible { outline: 3px solid var(--ink); outline-offset: 3px; }
 
-  #pair {
-    min-height: 100svh; background: var(--deep); color: var(--mist); display: flex; flex-direction: column;
-    padding: calc(env(safe-area-inset-top) + 13svh) 1.5rem 1.5rem;
-  }
-  #pair > * { width: 100%; max-width: 27rem; margin-inline: auto; }
-  .code { position: relative; display: block; margin-top: 2.75rem; }
-  .code input { position: absolute; inset: -1rem 0; width: 100%; opacity: 0; font-size: 1rem; border: 0; }
-  .digits { display: grid; grid-template-columns: repeat(3, 1fr) .35fr repeat(3, 1fr); gap: clamp(.5rem, 2.6vw, .85rem); }
-  .digit { aspect-ratio: 3 / 5; }
-  .digit svg { display: block; width: 100%; height: 100%; }
-  .digit rect { fill: var(--cyan); opacity: 0; }
-  .digit rect.on { opacity: 1; }
-  .digit rect.rest { opacity: .3; }
-  .code input:focus ~ .digits .next rect.rest { opacity: 1; }
-  .working .digit rect.on { animation: work 1s steps(2) infinite; }
-  @keyframes work { 50% { opacity: .45; } }
-  #hint { margin-top: 2rem; min-height: 3em; }
-  #hint.bad { color: #ffb8ae; }
+  /* The code */
+  #pair { max-width: 27rem; padding-top: calc(env(safe-area-inset-top) + clamp(1.5rem, 13svh, 9rem)); padding-bottom: 1.5rem; }
+  #pair h1 + p { margin-top: .5rem; }
+  .code { position: relative; display: block; margin-top: 2rem; cursor: text; }
+  /* On top and invisible, so a tap, a paste and a screen reader all find a normal field. */
+  .code input { position: absolute; inset: 0; z-index: 1; width: 100%; height: 100%; opacity: 0; font-size: 1rem; border: 0; }
+  .digits { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)) .25rem repeat(3, minmax(0, 1fr)); gap: .5rem; }
+  .digit { height: 4rem; display: grid; place-items: center; border-radius: .875rem; border: 1px solid var(--shape);
+    font-size: 1.875rem; font-weight: 600; line-height: 1; font-variant-numeric: tabular-nums; }
+  .digit.next { border-color: var(--ink); box-shadow: inset 0 0 0 1px var(--ink); }
+  .code input:focus ~ .digits .next::after { content: ""; width: 2px; height: 1.75rem; border-radius: 1px; background: var(--ink); }
+  .working { opacity: .45; }
+  #hint { margin-top: 1.25rem; min-height: 2.8em; }
+  .bad { color: var(--ink); font-weight: 600; }
+  .bad::before { content: "!"; display: inline-grid; place-items: center; width: 1.15em; height: 1.15em; margin-inline-end: .4em; border-radius: 50%; background: var(--ink); color: var(--paper); font-size: .85em; font-weight: 700; line-height: 1; vertical-align: .05em; }
 
-  #send { min-height: 100svh; max-width: 44rem; margin: 0 auto; padding: calc(env(safe-area-inset-top) + 1.75rem) 1.25rem calc(env(safe-area-inset-bottom) + 7.5rem); }
-  #note { margin-top: .5rem; color: var(--quiet); font-variant-numeric: tabular-nums; min-height: 1.45em; }
-  #list { list-style: none; margin-top: 1.5rem; display: grid; grid-template-columns: repeat(auto-fill, minmax(6.5rem, 1fr)); gap: .375rem; }
-  .item { position: relative; aspect-ratio: 1; overflow: hidden; border-radius: .5rem; background: var(--well); }
-  .item canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
-  canvas.grey { filter: grayscale(1); opacity: .32; }
-  .color { clip-path: inset(calc(100% - var(--part, 0%)) 0 0 0); transition: clip-path .25s linear; }
-  .plain .grey, .plain .color { position: absolute; inset: 0; }
-  .plain .color { background: var(--cyan); color: #04262d; }
-  .kind { position: absolute; inset: .55rem .55rem auto; font-weight: 700; font-size: 1.375rem; line-height: 1; }
-  .name { position: absolute; inset: auto .55rem .5rem; font-size: .8125rem; line-height: 1.25; max-height: 2.5em; overflow: hidden; overflow-wrap: anywhere; }
-  .percent { position: absolute; inset: auto 0 .4rem .55rem; font-weight: 700; font-size: 1.375rem; line-height: 1; color: #fff; text-shadow: 0 0 .5rem #000a; font-variant-numeric: tabular-nums; }
-  .plain .percent { display: none; }
-  .again { position: absolute; inset: 0; width: 100%; padding: .55rem; background: var(--paper); box-shadow: inset 0 0 0 2px var(--bad); border-radius: .5rem; color: var(--bad); font-size: .8125rem; line-height: 1.25; text-align: left; overflow: hidden; }
-  .again b { display: block; text-decoration: underline; text-underline-offset: .15em; }
-  h2 { margin: 1.75rem 0 0; font-weight: 700; font-size: 1.25rem; line-height: 1.25; overflow-wrap: anywhere; }
-  #where { margin-top: .25rem; color: var(--quiet); }
-  #got { list-style: none; margin-top: .75rem; }
-  .row { display: grid; grid-template-columns: 3.5rem minmax(0, 1fr) auto; align-items: center; gap: .85rem; padding: .375rem 0; }
-  .row .item { display: block; }
-  .row .item .name { display: none; }
-  .row .kind { font-size: .875rem; }
-  .row .percent { display: none; }
-  .what b { display: block; font-weight: 600; line-height: 1.3; max-height: 2.6em; overflow: hidden; overflow-wrap: anywhere; }
-  .what span { color: var(--quiet); font-size: .9375rem; font-variant-numeric: tabular-nums; }
-  .what span.bad { color: var(--bad); }
-  .save { min-height: 2.75rem; padding: 0 1.15rem; border-radius: 1.375rem; background: var(--deep); color: #fff; font-weight: 700; }
-  .save.used { background: none; color: inherit; box-shadow: inset 0 0 0 2px var(--well); }
-  .save:focus-visible, dialog button:focus-visible { outline: 3px solid var(--cyan); outline-offset: 3px; }
-  dialog { width: 100%; height: 100%; max-width: none; max-height: none; margin: 0; border: 0; background: var(--deep); color: var(--mist);
-    padding: calc(env(safe-area-inset-top) + 1.25rem) 1.25rem calc(env(safe-area-inset-bottom) + 1.25rem); }
-  dialog[open] { display: grid; grid-template-rows: auto minmax(0, 1fr) auto; gap: 1.25rem; text-align: center; }
-  dialog img { width: 100%; height: 100%; object-fit: contain; -webkit-touch-callout: default; }
-  dialog button { min-height: 2.75rem; padding: 0 1.25rem; font-weight: 700; color: var(--cyan); }
-  .bar { position: fixed; inset: auto 0 0; padding: 1rem 1.25rem calc(env(safe-area-inset-bottom) + 1rem); background: linear-gradient(transparent, var(--paper) 1.25rem); }
+  /* Sending and receiving */
+  #send { display: flex; flex-direction: column; padding-top: calc(env(safe-area-inset-top) + 1rem); padding-bottom: calc(env(safe-area-inset-bottom) + 7rem); }
+  .pc { display: flex; align-items: center; gap: .5rem; min-height: 1.5rem; font-size: .9375rem; }
+  .pc b { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .pc span { flex: none; color: var(--second); }
+  .pc i { flex: none; width: .5rem; height: .5rem; border-radius: 50%; background: var(--ink); border: 1.5px solid var(--ink); }
+  .away .pc i { background: none; }
+  #top { margin-top: 1.75rem; }
+  #title { font-variant-numeric: tabular-nums; }
+  .moving #title { font-size: clamp(4.5rem, 3.5rem + 5vw, 6rem); line-height: .95; letter-spacing: -.045em; margin-inline-start: -.04em; }
+  #bar { height: .375rem; margin-top: 1.25rem; border-radius: 1rem; background: var(--track); overflow: hidden; }
+  #bar i { display: block; height: 100%; border-radius: inherit; background: var(--ink); transform-origin: left; transform: scaleX(var(--all, 0)); }
+  #note { margin-top: .5rem; min-height: 1.4em; font-variant-numeric: tabular-nums; }
+  .moving #note { margin-top: .75rem; }
+  .group { margin-top: 2.25rem; }
+  .group > p { margin-top: .25rem; font-size: .9375rem; }
+  .group ul { margin-top: .5rem; container-type: inline-size; }
+  .row { position: relative; display: grid; grid-template-columns: 3rem minmax(0, 1fr) auto; align-items: center; gap: .875rem; min-height: 4.25rem; padding-block: .625rem; }
+  .row + .row::before { content: ""; position: absolute; inset: 0 0 auto 3.875rem; border-top: 1px solid var(--line); }
+  @media (min-resolution: 2dppx) { .row + .row::before { border-top-width: .5px; } }
+  /* Large text: the button goes under the name. */
+  @container (max-width: 15rem) { .row { grid-template-columns: 3rem minmax(0, 1fr); } .end:has(button) { grid-column: 2; } .end:not(:has(button)) { display: none; } }
+  .thumb { width: 3rem; height: 3rem; display: grid; place-items: center; border-radius: .625rem; overflow: hidden; background: var(--fill); font-size: .6875rem; font-weight: 700; letter-spacing: .02em; }
+  .thumb canvas { width: 100%; height: 100%; filter: grayscale(1); }
+  .what b { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; font-weight: 500; line-height: 1.3; overflow-wrap: anywhere; }
+  .what span { display: block; color: var(--second); font-size: .9375rem; line-height: 1.35; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+  .what span.bad { color: var(--ink); }
+  .state { width: 1.75rem; height: 1.75rem; }
+  .state circle { fill: none; stroke: var(--track); stroke-width: 3; }
+  .state .arc { stroke: var(--ink); stroke-linecap: round; stroke-dasharray: 100px; stroke-dashoffset: calc(100px - var(--part, 0) * 1px); transform: rotate(-90deg); transform-origin: center; opacity: 0; }
+  .state path { fill: none; stroke: var(--paper); stroke-width: 2.5; stroke-linecap: round; stroke-linejoin: round; opacity: 0; }
+  .sending .arc { opacity: 1; }
+  .done .arc { opacity: 1; fill: var(--ink); stroke-dashoffset: 0; }
+  .done .state path { opacity: 1; }
+  .small { min-height: 2.75rem; min-width: 4.5rem; padding-inline: 1.125rem; border-radius: 1.375rem; background: var(--ink); color: var(--paper); font-size: .9375rem; font-weight: 600; border: 1px solid transparent; }
+  .small.used { background: var(--fill); color: var(--ink); }
+
+  .empty #top { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; text-align: center; margin-top: 0; padding-block: 2rem; }
+  .empty #note { max-width: 19rem; margin-top: .75rem; }
+  #art { display: none; width: 4.5rem; height: 4.5rem; margin-bottom: 1.5rem; padding: 1.25rem; border-radius: 50%; background: var(--ink); cursor: pointer; touch-action: manipulation; }
+  #art path { fill: none; stroke: var(--paper); stroke-width: 2.25; stroke-linecap: round; stroke-linejoin: round; }
+  .empty #art { display: block; }
+
+  .bar { position: fixed; inset: auto 0 0; z-index: 2; padding: 2.5rem var(--edge-end) calc(env(safe-area-inset-bottom) + 1rem) var(--edge); pointer-events: none; }
+  .bar::before { content: ""; position: absolute; inset: 0; background: linear-gradient(transparent, var(--paper) 2.5rem); }
+  .empty .bar::before { display: none; }
   .bar input { position: absolute; width: 1px; height: 1px; opacity: 0; }
-  .bar label { display: block; max-width: 41.5rem; margin: 0 auto; padding: 1.05rem; border-radius: 1.1rem; background: var(--deep); color: #fff; font-weight: 700; font-size: 1.125rem; text-align: center; cursor: pointer; }
-  .bar label:active { transform: scale(.985); }
-  .empty .bar { inset: 0; display: flex; align-items: flex-end; pointer-events: none; background: none; }
-  .empty .bar label { width: 100%; pointer-events: auto; }
-  .drop .bar label, .bar input:focus-visible + label, .again:focus-visible { outline: 3px solid var(--cyan); outline-offset: 3px; }
-  @media (prefers-color-scheme: dark) { .save:not(.used) { background: var(--cyan); color: #04262d; } .bar label { background: var(--cyan); color: #04262d; } }
-  @media (prefers-reduced-motion: reduce) { * { animation: none !important; transition: none !important; } }
-  @media (max-height: 30rem) { #pair { padding-top: 1.5rem; } .code { margin-top: 1.25rem; max-width: 16rem !important; } }
+  .bar label { position: relative; display: grid; place-items: center; min-height: 3.375rem; max-width: 35.5rem; margin-inline: auto; padding: .75rem 1.25rem; border-radius: 1.6875rem; border: 1px solid transparent;
+    background: var(--ink); color: var(--paper); font-size: 1.0625rem; font-weight: 600; text-align: center; cursor: pointer; pointer-events: auto; touch-action: manipulation; }
+  .drop .bar label, .bar input:focus-visible + label { outline: 3px solid var(--ink); outline-offset: 3px; }
+
+  /* A photo from the PC, in its own colors */
+  dialog { width: 100%; height: 100%; max-width: none; max-height: none; border: 0; background: #000; color: #fff; overscroll-behavior: contain;
+    padding: calc(env(safe-area-inset-top) + .75rem) var(--edge-end) calc(env(safe-area-inset-bottom) + 1rem) var(--edge); }
+  dialog[open] { display: grid; grid-template-rows: auto minmax(0, 1fr) auto auto; gap: 1rem; }
+  dialog img { width: 100%; height: 100%; object-fit: contain; -webkit-touch-callout: default; }
+  dialog p { text-align: center; text-wrap: balance; }
+  dialog :focus-visible { outline-color: #fff; }
+  #close { justify-self: end; min-height: 2.75rem; min-width: 2.75rem; padding-inline: .5rem; margin-inline-end: -.5rem; font-weight: 600; }
+  #tofiles { width: 100%; max-width: 35.5rem; justify-self: center; min-height: 3.375rem; border-radius: 1.6875rem; background: #fff; color: #000; font-weight: 600; }
+
+  @media (hover: hover) and (pointer: fine) {
+    .bar label:hover, #art:hover, .small:hover, #tofiles:hover { opacity: .82; }
+    #close:hover { text-decoration: underline; text-underline-offset: .2em; }
+  }
+  .bar label:active, #art:active, .small:active, #tofiles:active { opacity: .7; }
+  @media (prefers-reduced-motion: no-preference) {
+    .bar label, #art, .small, #tofiles { transition: transform 120ms var(--out), opacity 120ms var(--out); }
+    .bar label:active, #art:active, .small:active, #tofiles:active { transform: scale(.97); }
+    #bar i { transition: transform 250ms linear; }
+    .state .arc { transition: stroke-dashoffset 250ms linear, fill 160ms var(--out), opacity 160ms var(--out); }
+    .state path { transition: opacity 160ms var(--out); }
+    .page, dialog { transition: opacity 240ms var(--out); }
+    @starting-style { .page, dialog[open] { opacity: 0; } }
+    .wrong { animation: wrong 320ms var(--out); }
+    @keyframes wrong { 20% { transform: translateX(-8px); } 50% { transform: translateX(6px); } 80% { transform: translateX(-3px); } }
+  }
+  @media (max-height: 30rem) {
+    #pair { padding-top: calc(env(safe-area-inset-top) + 1rem); }
+    .code { margin-top: 1rem; }
+    .digit { height: 3rem; }
+    #art { margin-bottom: .75rem; width: 3.5rem; height: 3.5rem; padding: 1rem; }
+    .empty #top { padding-block: 1rem; }
+  }
+  @media (forced-colors: active) {
+    .digit, .thumb, #art, .small, .bar label, #tofiles { border: 1px solid ButtonText; }
+    .code input:focus ~ .digits .next { outline: 3px solid Highlight; }
+    #bar { border: 1px solid CanvasText; }
+    #bar i, .pc i { forced-color-adjust: none; background: CanvasText; }
+    .state circle { stroke: GrayText; } .state .arc { stroke: CanvasText; } .done .arc { fill: CanvasText; } .state path { stroke: Canvas; }
+  }
 </style>
 <main>
-  <section id="pair">
-    <h1>Type the code from {{name}}</h1>
+  <section id="pair" class="page">
+    <h1>Enter the code</h1>
+    <p class="quiet">It’s on the screen of {{name}}, next to the QR code.</p>
     <label class="code">
       <span class="heard">6-digit code</span>
       <input id="code" inputmode="numeric" pattern="[0-9]*" autocomplete="off" maxlength="6" aria-describedby="hint" autofocus>
       <span class="digits" id="digits" aria-hidden="true"></span>
     </label>
-    <p id="hint" role="status">It is next to the QR code on the PC.</p>
+    <p id="hint" role="status"></p>
   </section>
-  <section id="send" class="empty" hidden>
-    <h1 id="title" tabindex="-1">Send to {{name}}</h1>
-    <p id="note">What you choose goes straight to the PC. What you send from the PC appears here.</p>
+  <section id="send" class="page empty" hidden>
+    <p class="pc"><i></i><b>{{name}}</b><span id="link">Connected</span></p>
+    <div id="top">
+      <label id="art" for="files" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M12 20V4M5 11l7-7 7 7"/></svg></label>
+      <h1 id="title" tabindex="-1"></h1>
+      <div id="bar" role="progressbar" aria-label="Everything" aria-valuemin="0" aria-valuemax="100" hidden><i></i></div>
+      <p id="note" class="quiet"></p>
+    </div>
     <p id="heard" class="heard" role="status"></p>
-    <section id="from" hidden>
+    <section id="from" class="group" hidden>
       <h2>From {{name}}</h2>
-      <p id="where"></p>
+      <p id="where" class="quiet" hidden>Photos can go to Photos. Everything else goes to Files.</p>
       <ul id="got"></ul>
     </section>
-    <ul id="list"></ul>
+    <section id="to" class="group" hidden>
+      <h2>To {{name}}</h2>
+      <ul id="list"></ul>
+    </section>
     <div class="bar">
       <input id="files" type="file" multiple>
       <label for="files" id="choose">Choose photos or files</label>
     </div>
   </section>
   <dialog id="photo" aria-label="Photo">
-    <p>Hold the picture, then choose Save to Photos</p>
+    <button id="close">Done</button>
     <img id="large" alt="">
-    <div><button id="tofiles">Save to Files</button><button id="close">Close</button></div>
+    <p>Touch and hold the photo to save it to Photos.</p>
+    <button id="tofiles">Save to Files</button>
   </dialog>
 </main>
 <script src="/page.js"></script>

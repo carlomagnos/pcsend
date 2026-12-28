@@ -76,36 +76,29 @@ function numbers(kind, id, offset) {
   return b;
 }
 
-const size = (n) => n < 1e6 ? `${Math.ceil(n / 1e3)} KB` : n < 1e8 ? `${(n / 1e6).toFixed(1)} MB` : n < 1e9 ? `${Math.round(n / 1e6)} MB` : `${(n / 1e9).toFixed(2)} GB`;
-const files = (n) => n === 1 ? "1 file" : `${n} files`;
+const size = (n) => n < 1e6 ? `${Math.ceil(n / 1e3)}\u00a0KB` : n < 1e8 ? `${(n / 1e6).toFixed(1)}\u00a0MB` : n < 1e9 ? `${Math.round(n / 1e6)}\u00a0MB` : `${(n / 1e9).toFixed(2)}\u00a0GB`;
+const files = (n) => n === 1 ? "1 file" : `${n}\u00a0files`;
+const NAME = document.querySelector(".pc b").textContent;
 const make = (tag, name, parent) => { const e = document.createElement(tag); e.className = name; parent?.append(e); return e; };
 
-// ---- The code, in the same blocks as on the PC
+// ---- The code
 
-const SHAPES = ["75557", "26227", "71747", "71717", "55711", "74717", "74757", "71111", "75757", "75717"];
 const digits = Array.from({ length: 6 }, (_, i) => {
   if (i === 3) make("span", "", $("digits"));
-  const cell = make("span", "digit", $("digits"));
-  cell.innerHTML = '<svg viewBox="0 0 3 5" shape-rendering="crispEdges">' +
-    Array.from({ length: 15 }, (_, n) => `<rect x="${n % 3}" y="${Math.floor(n / 3)}" width="1" height="1"/>`).join("") + "</svg>";
-  return cell;
+  return make("span", "digit", $("digits"));
 });
 
 function drawCode(code) {
-  digits.forEach((cell, i) => {
-    const shape = SHAPES[code[i]];
-    cell.classList.toggle("next", i === code.length);
-    cell.querySelectorAll("rect").forEach((r, n) => {
-      const on = shape && (Number(shape[Math.floor(n / 3)]) >> (2 - n % 3)) & 1;
-      r.setAttribute("class", on ? "on" : !shape && n >= 12 ? "rest" : "");
-    });
-  });
+  digits.forEach((cell, i) => { cell.textContent = code[i] ?? ""; cell.classList.toggle("next", i === code.length); });
 }
 
-function hint(text, bad) { $("hint").textContent = text; $("hint").className = bad ? "bad" : ""; }
+function hint(text, bad) {
+  $("hint").textContent = text;
+  $("hint").className = bad ? "bad" : "quiet";
+  $("digits").classList.toggle("wrong", !!bad);
+}
 
 function show(pairing) {
-  document.documentElement.classList.toggle("pairing", pairing);
   $("pair").hidden = !pairing; $("send").hidden = pairing;
   if (pairing) { $("code").value = ""; $("code").disabled = false; drawCode(""); $("code").focus(); } else $("title").focus();
 }
@@ -113,10 +106,11 @@ function show(pairing) {
 $("code").addEventListener("input", async (e) => {
   const box = e.target, code = box.value = box.value.replace(/\D/g, "").slice(0, 6);
   drawCode(code);
+  if (code) hint("");
   if (code.length !== 6) return;
   box.disabled = true;
   $("digits").classList.add("working");
-  hint("Connecting");
+  hint("Connecting…");
   try {
     await pair(code);
     show(false);
@@ -131,76 +125,97 @@ $("code").addEventListener("input", async (e) => {
 
 // ---- Files
 
-/** Everything that was chosen: { file, li, part, state: "waiting" | "sending" | "done" | "failed" } */
+/** Everything that was chosen: { file, li, sent, state: "waiting" | "sending" | "done" | "failed", old: sent before the last choice } */
 const items = [];
 let running = false, offline = false, number = 0, speed = [];
 
+/** The large text at the top. Only what was chosen last counts, or a small file after a large one would start at 99%. */
 function status() {
-  const live = items.filter((i) => i.state !== "failed"), done = live.filter((i) => i.state === "done").length, failed = items.length - live.length;
+  const now = items.filter((i) => !i.old), live = now.filter((i) => i.state !== "failed"), done = live.filter((i) => i.state === "done").length, failed = now.length - live.length;
   const total = live.reduce((n, i) => n + i.file.size, 0), sent = live.reduce((n, i) => n + i.sent, 0);
+  const moving = done < live.length, unsaved = [...got.values()].filter((g) => !g.saved).length;
+  $("to").hidden = !items.length;
   $("send").classList.toggle("empty", !items.length && $("from").hidden);
+  $("send").classList.toggle("moving", moving);
+  $("send").classList.toggle("away", offline);
+  $("link").textContent = offline ? "Reconnecting…" : "Connected";
   $("choose").textContent = items.length ? "Send more" : "Choose photos or files";
-  if (!items.length) {
-    if (offline) $("note").textContent = "Cannot reach the PC. Is pcsend still open?";
-    else if (!$("from").hidden) $("note").textContent = "Connected";
-    return;
+  $("bar").hidden = !moving;
+
+  let title, note;
+  if (moving) {
+    const part = total ? sent / total : 0, [first, last] = [speed[0], speed.at(-1)];
+    const rate = speed.length > 1 && last[0] - first[0] > 1000 ? (last[1] - first[1]) / (last[0] - first[0]) * 1000 : 0, left = Math.ceil((total - sent) / rate);
+    title = `${Math.floor(part * 100)}%`;
+    note = offline ? "Is pcsend still open on the PC? Sending continues by itself."
+      : `${live.length > 1 ? `${done + 1} of ${live.length}` : size(total)}` + (rate ? `, ${size(rate)}/s, ${left < 60 ? `${left}\u00a0s` : `${Math.ceil(left / 60)}\u00a0min`} left` : ". Keep this page open.");
+    $("bar").firstChild.style.setProperty("--all", part);
+    $("bar").setAttribute("aria-valuenow", Math.floor(part * 100));
+  } else if (items.length) {
+    title = failed ? `${failed} not sent` : now.length === 1 ? "Sent" : `All ${now.length} sent`;
+    note = failed ? (done ? `The other ${done === 1 ? "one" : done} arrived. Try again below.` : "Try again below.")
+      : unsaved ? "Save the files from the PC before you close this page." : `${size(total)}. You can close this page.`;
+    if ($("heard").dataset.said !== title) $("heard").textContent = $("heard").dataset.said = title;
+  } else if (!$("from").hidden) {
+    title = "Files for you";
+    note = unsaved ? "They stay only on this page until you save them." : "You can close this page.";
+  } else {
+    title = `Send to ${NAME}`;
+    note = offline ? "Is pcsend still open on the PC?" : "Files go straight to the PC. What the PC sends you appears here.";
   }
-  const all = done === live.length;
-  const text = !live.length ? "Nothing was sent" : all ? (done === 1 ? "It arrived" : `All ${done} arrived`) : `Sending ${done + 1} of ${live.length}`;
-  if ($("title").textContent !== text) { $("title").textContent = text; if (all) $("heard").textContent = text; }
-  const [first, last] = [speed[0], speed.at(-1)], rate = speed.length > 1 && last[0] - first[0] > 1000 ? (last[1] - first[1]) / (last[0] - first[0]) * 1000 : 0;
-  const left = rate ? Math.ceil((total - sent) / rate) : 0;
-  $("note").textContent = offline ? (all ? "Cannot reach the PC. Is pcsend still open?" : "Looking for the PC. It continues by itself")
-    : all ? (failed ? `${files(failed)} could not be sent` : `${size(total)}. ${[...got.values()].some((g) => !g.saved) ? "Save the files from the PC before you close this page" : "You can close this page"}`)
-    : `${size(sent)} of ${size(total)}` + (rate ? `, ${size(rate)}/s, ${left < 60 ? `${left} s` : `${Math.ceil(left / 60)} min`} left` : ". Keep this page open");
+  if ($("title").textContent !== title) $("title").textContent = title;
+  if ($("note").textContent !== note) $("note").textContent = note;
 }
 
 /** The PC answered. */
 function online() { if (offline) { offline = false; status(); } }
 
+/** What a row says, and its ring: waiting, sending, done or failed. */
+function mark(item, state, text) {
+  item.li.className = `row ${state}`;
+  item.text.textContent = text;
+  item.text.className = state === "failed" ? "bad" : "";
+}
+
 function draw(item) {
-  item.li.style.setProperty("--part", `${item.part}%`);
-  item.li.classList.toggle("done", item.state === "done");
-  item.percent.textContent = item.state === "sending" ? `${Math.floor(item.part)}%` : "";
-  item.heard.textContent = `${item.file.name}, ${{ waiting: "waiting", sending: "sending", done: "arrived", failed: "not sent" }[item.state]}`;
+  const { file, state } = item, part = file.size ? 100 * item.sent / file.size : 0;
+  item.li.style.setProperty("--part", part);
+  mark(item, state, { waiting: `${size(file.size)}, waiting`, sending: `${size(file.size)}, ${Math.floor(part)}%`, done: size(file.size), failed: item.why }[state]);
   status();
 }
 
-/** A square with the kind and name of a file, until there is a picture of it. */
-function tile(name, li) {
-  const dot = name.lastIndexOf(".");
-  // Twice: the colored copy covers the other one as the file arrives, so the text can be read at every point.
-  for (const layer of ["grey", "color"]) {
-    const side = make("span", layer, li);
-    side.ariaHidden = "true";
-    make("span", "kind", side).textContent = dot > 0 ? name.slice(dot + 1, dot + 6).toUpperCase() : "File";
-    make("span", "name", side).textContent = name;
-  }
+/** A line in one of the lists. Its picture is the kind of file until there is a real one. */
+function row(name) {
+  const li = make("li", "row waiting"), thumb = make("span", "thumb", li), what = make("span", "what", li), end = make("span", "end", li), dot = name.lastIndexOf(".");
+  thumb.ariaHidden = "true";
+  thumb.textContent = dot > 0 && name.length - dot < 6 ? name.slice(dot + 1).toUpperCase() : "FILE";
+  make("b", "", what).textContent = name;
+  end.innerHTML = '<svg class="state" viewBox="0 0 28 28" aria-hidden="true"><circle cx="14" cy="14" r="12"/><circle class="arc" cx="14" cy="14" r="12" pathLength="100"/><path d="M8.5 14.5l3.8 3.8 7.4-8"/></svg>';
+  return { li, thumb, end, text: make("span", "", what) };
+}
+
+function button(item, text, label) {
+  const b = make("button", "small", item.end);
+  b.textContent = text;
+  b.setAttribute("aria-label", label);
+  item.end.firstChild.style.display = "none";
+  return b;
 }
 
 function add(file) {
-  const li = make("li", "item plain");
-  tile(file.name, li);
-  const percent = make("span", "percent", li);
-  percent.ariaHidden = "true";
-  const item = { file, li, percent, heard: make("span", "heard", li), part: 0, sent: 0, state: "waiting" };
-  $("list").append(li);
+  const item = { file, ...row(file.name), sent: 0, state: "waiting" };
+  $("list").append(item.li);
   items.push(item);
-  draw(item);
   return item;
 }
 
-/** Draws the middle of a picture twice: grey, and in color for the part that arrived. */
+/** The middle of a picture. */
 function picture(item, source, width, height) {
-  const side = Math.min(width, height), grey = make("canvas", "grey"), color = make("canvas", "color");
+  const side = Math.min(width, height), c = document.createElement("canvas");
   if (!side) return;
-  for (const c of [grey, color]) {
-    c.width = c.height = 240;
-    c.getContext("2d").drawImage(source, (width - side) / 2, (height - side) / 2, side, side, 0, 0, 240, 240);
-  }
-  item.li.querySelectorAll(".grey, .color").forEach((e) => e.remove());
-  item.li.classList.remove("plain");
-  item.li.prepend(grey, color);
+  c.width = c.height = 144;
+  c.getContext("2d").drawImage(source, (width - side) / 2, (height - side) / 2, side, side, 0, 0, 144, 144);
+  item.thumb.replaceChildren(c);
 }
 
 /** One preview at a time, since phones have little memory. Without one, the name is shown. */
@@ -227,13 +242,14 @@ async function preview(item) {
 
 let previews = Promise.resolve();
 function choose(list) {
-  for (const file of list) { const item = add(file); previews = previews.then(() => preview(item)); }
+  if (!running) items.forEach((i) => { i.old = i.state !== "waiting"; });
+  $("heard").dataset.said = "";
+  for (const file of list) { const item = add(file); draw(item); previews = previews.then(() => preview(item)); }
   run();
 }
 
 function progress(item, bytes) {
   item.sent += bytes;
-  item.part = item.file.size ? 100 * item.sent / item.file.size : 100;
   speed.push([performance.now(), (speed.at(-1)?.[1] ?? 0) + bytes]);
   while (speed.length > 2 && speed.at(-1)[0] - speed[0][0] > 4000) speed.shift();
   draw(item);
@@ -244,7 +260,7 @@ async function upload(item) {
   const lost = () => { offline = true; status(); };
   const say = async (...content) => { await ask(content, lost); online(); };
   new DataView(time.buffer).setBigUint64(0, BigInt(Math.max(0, file.lastModified || Date.now())), true);
-  item.state = "sending"; item.sent = 0; item.part = 0;
+  item.state = "sending"; item.sent = 0;
   draw(item);
   await say(numbers(1, id, file.size), time, new TextEncoder().encode(file.name));
   let next = 0, failed;
@@ -260,7 +276,7 @@ async function upload(item) {
   };
   await Promise.all(Array.from({ length: AT_ONCE }, () => worker().catch((e) => { failed = e; throw e; })));
   await say(numbers(3, id, 0));
-  item.part = 100; item.state = "done";
+  item.state = "done";
   draw(item);
 }
 
@@ -273,13 +289,14 @@ async function run() {
     try {
       await upload(item);
     } catch (e) {
-      item.sent = item.part = 0;
+      item.sent = 0;
       if (e instanceof Gone) { item.state = "waiting"; draw(item); gone(e); break; }
       item.state = "failed";
-      const again = make("button", "again", item.li);
-      again.textContent = `${item.file.name}: ${e.message} `;
-      make("b", "", again).textContent = "Try again";
-      again.onclick = () => { again.remove(); item.state = "waiting"; draw(item); run(); };
+      item.why = `${e.message}.`;
+      // Where it can be seen.
+      $("list").prepend(item.li);
+      const again = button(item, "Retry", `Send ${item.file.name} again`);
+      again.onclick = () => { again.remove(); item.end.firstChild.style.display = ""; item.state = "waiting"; item.old = false; draw(item); run(); };
       draw(item);
     }
   }
@@ -291,7 +308,7 @@ function gone(e) {
   if (!session) return;
   session = undefined; offline = false; number = 0;
   // Numbers start again. What arrived stays, so it can still be saved.
-  got.forEach((g) => g.url || g.row.remove());
+  got.forEach((g) => g.url || g.li.remove());
   got = new Map();
   $("from").hidden = !$("got").children.length;
   show(true);
@@ -313,19 +330,14 @@ const apple = /iPhone|iPad/.test(navigator.userAgent) || (/Mac/.test(navigator.u
 /** What the PC offered, by its number. */
 let got = new Map(), gets = Promise.resolve();
 
-function say(entry, text, bad) { entry.text.textContent = text; entry.text.className = bad ? "bad" : ""; }
-
 function offered({ id, name, size: bytes }, top) {
-  const li = make("li", "row"), box = make("span", "item plain", li), what = make("span", "what", li);
-  tile(name, box);
-  make("b", "", what).textContent = name;
-  const entry = { id, name, size: bytes, li: box, row: li, text: make("span", "", what), mine: session };
+  const entry = { id, name, size: bytes, ...row(name), mine: session };
   got.set(id, entry);
-  $("got").insertBefore(li, top);
+  $("got").insertBefore(entry.li, top);
   $("from").hidden = false;
   status();
-  if (apple) $("where").textContent = "Saved files go to the Files app. Photos can go to Photos.";
-  say(entry, `${size(bytes)}, waiting`);
+  $("where").hidden = !apple;
+  mark(entry, "waiting", `${size(bytes)}, waiting`);
   gets = gets.then(() => get(entry));
 }
 
@@ -343,8 +355,8 @@ async function get(entry) {
       parts[from / PIECE] = new Blob([data]);
       have += data.length;
       const percent = Math.floor(100 * have / entry.size);
-      entry.li.style.setProperty("--part", `${percent}%`);
-      say(entry, `${size(entry.size)}, ${percent}%`);
+      entry.li.style.setProperty("--part", percent);
+      mark(entry, "sending", `${size(entry.size)}, ${percent}%`);
     }
   };
   try {
@@ -353,19 +365,16 @@ async function get(entry) {
     await ask([numbers(5, entry.id, 1)], lost);
   } catch (e) {
     if (e instanceof Gone && session === entry.mine) gone(e);
-    else say(entry, `${e.message}. Send it again`, true);
+    else { entry.saved = true; mark(entry, "failed", `${e.message}. Send it again from the PC.`); entry.end.replaceChildren(); status(); }
     return;
   }
-  entry.li.style.setProperty("--part", "100%");
   entry.file = new Blob(parts, { type: TYPES[entry.name.split(".").pop().toLowerCase()] ?? "application/octet-stream" });
   entry.url = URL.createObjectURL(entry.file);
-  say(entry, size(entry.size));
+  mark(entry, "done", size(entry.size));
   $("heard").textContent = `${entry.name} is ready to save`;
-  const save = make("button", "save", entry.row);
-  save.textContent = "Save";
-  save.setAttribute("aria-label", `Save ${entry.name}`);
+  const save = button(entry, "Save", `Save ${entry.name}`);
   save.onclick = () => { entry.saved = true; status(); save.classList.add("used"); if (apple && entry.shown) large(entry); else toFiles(entry); };
-  previews = previews.then(() => preview(entry)).then(() => { entry.shown = entry.file.type.startsWith("image/") && !entry.li.classList.contains("plain"); });
+  previews = previews.then(() => preview(entry)).then(() => { entry.shown = entry.file.type.startsWith("image/") && !!entry.thumb.firstElementChild; });
 }
 
 function toFiles(entry) {
@@ -406,5 +415,9 @@ async function listen() {
   }
 }
 
+// Safari shows a press at once only if the page listens for touches.
+addEventListener("touchstart", () => {}, { passive: true });
+
+status();
 show(true);
 listen();
