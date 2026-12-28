@@ -120,10 +120,11 @@ pub fn serve(config: &Config) -> Result<()> {
                     .into_iter()
                     .find(|p| p.fingerprint == conn.peer_fingerprint)
                     .ok_or_else(|| Error::new(Kind::NotPaired, "unknown PC"))?;
-                crate::send::handle(&mut conn, &config, &peer).map(|_| peer.name)
+                crate::send::handle(&mut conn, &config, &peer).map(|sent| sent.then_some(peer.name))
             })();
             match result {
-                Ok(name) => log(&config, &format!("{name} at {addr}: ok")),
+                Ok(None) => {}
+                Ok(Some(name)) => log(&config, &format!("{name} at {addr}: ok")),
                 Err(e) => log(&config, &format!("{addr}: {e}")),
             }
         });

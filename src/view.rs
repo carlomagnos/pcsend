@@ -1,0 +1,702 @@
+//! Draws the app. Uses the terminal's own colors, so it fits light and dark themes.
+
+use crate::app::{App, Enter, Online, Screen, Sending, Tone};
+use crate::error::{Error, Kind};
+use crate::look::{self, DONE, OFF, ON, ago, plural, size};
+use crate::picker::{Picker, is_path};
+use crate::send::Outcome;
+use ratatui::Frame;
+use ratatui::layout::Rect;
+use ratatui::style::{Color, Modifier, Style, Stylize};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::Paragraph;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+
+const ACCENT: Color = Color::Cyan;
+const DIM: Style = Style::new().fg(Color::DarkGray);
+const WIDEST: u16 = 92;
+
+type Lines = Vec<Line<'static>>;
+type Keys = Vec<(&'static str, String)>;
+
+/// Cuts text to a width in columns. Wide characters take two.
+fn cut(text: &str, width: usize) -> String {
+    if text.width() <= width {
+        return text.into();
+    }
+    let mut used = 0;
+    let fits = |c: &char| {
+        used += c.width().unwrap_or(0);
+        used < width
+    };
+    text.chars().take_while(fits).collect::<String>() + if width > 0 { "…" } else { "" }
+}
+
+/// Cuts the start instead, because the end of a path says more.
+fn cut_start(text: &str, width: usize) -> String {
+    let back: String = text.chars().rev().collect();
+    cut(&back, width).chars().rev().collect()
+}
+
+/// Breaks text between words.
+fn wrap(text: &str, width: usize) -> Vec<String> {
+    let mut lines = vec![String::new()];
+    for word in text.split_whitespace() {
+        let last = lines.last_mut().expect("never empty");
+        if last.is_empty() {
+            *last = cut(word, width);
+        } else if last.width() + 1 + word.width() <= width {
+            *last += &format!(" {word}");
+        } else {
+            lines.push(cut(word, width));
+        }
+    }
+    lines
+}
+
+/// Text on the left and right edge. The left one gives way.
+fn sides(mark: Span<'static>, left: &str, style: Style, right: Vec<Span<'static>>, width: usize) -> Line<'static> {
+    let taken = mark.width() + right.iter().map(Span::width).sum::<usize>();
+    let left = cut(left, width.saturating_sub(taken + 2));
+    let gap = width.saturating_sub(taken + left.width());
+    let mut line = vec![mark, Span::styled(left, style), " ".repeat(gap).into()];
+    line.extend(right);
+    line.into()
+}
+
+fn title(text: impl Into<String>) -> Line<'static> {
+    Line::from(text.into().bold())
+}
+
+fn dim(text: impl Into<String>) -> Span<'static> {
+    Span::styled(text.into(), DIM)
+}
+
+fn marker(on: bool) -> Span<'static> {
+    if on { "› ".fg(ACCENT).bold() } else { "  ".into() }
+}
+
+fn row_style(on: bool) -> Style {
+    if on { Style::new().fg(ACCENT).add_modifier(Modifier::BOLD) } else { Style::new() }
+}
+
+fn wrapped(text: &str, width: usize, style: Style) -> Lines {
+    wrap(text, width).into_iter().map(|l| Line::styled(l, style)).collect()
+}
+
+fn keys(list: &[(&'static str, &str)]) -> Keys {
+    list.iter().map(|(k, what)| (*k, what.to_string())).collect()
+}
+
+/// A bar where something moves, for work without a known end.
+fn moving(app: &App, width: usize) -> Line<'static> {
+    let size = 6.min(width);
+    let steps = (width - size).max(1) * 2;
+    let at = (app.start.elapsed().as_millis() / 45) as usize % steps;
+    let at = if at > width - size { steps - at } else { at };
+    vec![dim("░".repeat(at)), "█".repeat(size).fg(ACCENT), dim("░".repeat(width - size - at))].into()
+}
+
+/// First name, and how many more there are.
+fn what(files: &[PathBuf]) -> String {
+    let first = files.first().and_then(|f| f.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    match files.len() {
+        0 | 1 => first,
+        n => format!("{first} and {} more", n - 1),
+    }
+}
+
+fn short(path: &Path) -> String {
+    let home = std::env::var_os("USERPROFILE").map(PathBuf::from);
+    match home.as_ref().and_then(|h| path.strip_prefix(h).ok()) {
+        Some(rest) if rest.as_os_str().is_empty() => "~".into(),
+        Some(rest) => format!("~\\{}", rest.display()),
+        None => path.display().to_string(),
+    }
+}
+
+pub fn draw(f: &mut Frame, app: &App) {
+    let all = f.area();
+    if all.width < 44 || all.height < 14 {
+        return f.render_widget(Paragraph::new("Make this window a little bigger"), all);
+    }
+    let area = Rect { x: 2, y: 1, width: (all.width - 4).min(WIDEST), height: all.height - 2 };
+    let width = usize::from(area.width);
+    // Title, empty line, content, empty line, message, keys.
+    let room = usize::from(area.height) - 5;
+    let (body, keys) = match &app.screen {
+        Screen::Home => home(app, width, room),
+        Screen::Remove(p) => (
+            vec![
+                title(format!("Remove {}?", p.name)),
+                Line::default(),
+                Line::from("It can no longer send files here, and you can no longer send to it."),
+                Line::styled("To use it again, pair both PCs again.", DIM),
+            ],
+            keys(&[("y", "remove"), ("n", "keep")]),
+        ),
+        Screen::Pick(p) => pick(app, p, width, room),
+        Screen::Sending(s) => sending(app, s, width),
+        Screen::Done(o, time) => done(o, *time, width, room),
+        Screen::Failed { to, files, error } => failed(to, files, error, width),
+        Screen::PairHow(row) => pair_how(*row, width),
+        Screen::ShowCode { code, left } => show_code(app, code.as_deref(), *left, width),
+        Screen::EnterCode(e) => enter_code(app, e, width),
+        Screen::Settings { row, busy } => settings(app, *row, *busy, width),
+    };
+    let line = |n: u16| Rect { y: area.y + n, height: 1, ..area };
+    f.render_widget(sides("agentsend".fg(ACCENT).bold(), "", DIM, vec![dim(app.name.clone())], width), line(0));
+    f.render_widget(Paragraph::new(body), Rect { y: area.y + 2, height: room as u16, ..area });
+    if let Some((tone, text, _)) = &app.notice {
+        let color = match tone {
+            Tone::Good => Style::new().fg(Color::Green),
+            Tone::Plain => Style::new(),
+            Tone::Bad => Style::new().fg(Color::Red),
+        };
+        f.render_widget(Line::styled(cut(text, width), color), line(area.height - 2));
+    }
+    f.render_widget(footer(keys, width), line(area.height - 1));
+}
+
+/// Leaves out keys from the middle if there is no room. The first and last matter most.
+fn footer(mut keys: Keys, width: usize) -> Line<'static> {
+    let size = |k: &Keys| k.iter().map(|(a, b)| a.width() + b.width() + 1).sum::<usize>() + 3 * k.len().saturating_sub(1);
+    while size(&keys) > width && keys.len() > 2 {
+        keys.remove(keys.len() - 2);
+    }
+    let mut line = vec![];
+    for (key, what) in keys {
+        if !line.is_empty() {
+            line.push(Span::raw("   "));
+        }
+        line.extend([key.bold(), dim(format!(" {what}"))]);
+    }
+    line.into()
+}
+
+fn home(app: &App, width: usize, room: usize) -> (Lines, Keys) {
+    let mut t: Lines = vec![];
+    if !app.files.is_empty() {
+        t.push(title(cut(&format!("Send {} to", what(&app.files)), width)));
+    } else if app.pcs.is_empty() {
+        t.push(title("Welcome"));
+        t.extend(wrapped("Open agentsend on your other PC too, then pair them once. After that you can send files both ways.", width, DIM));
+    } else {
+        t.push(title("Your PCs"));
+    }
+    t.push(Line::default());
+    // The receiving line and the inbox stay visible with many PCs.
+    let most = (room.saturating_sub(9)).max(2);
+    let first = (app.row + 1).saturating_sub(most);
+    for (i, pc) in app.pcs.iter().enumerate().skip(first).take(most) {
+        let (dot, state) = match pc.online {
+            Online::Yes(via) => (ON.fg(Color::Green), dim(format!("online, {}", look::network(via)))),
+            Online::No => (dim(OFF), dim("offline")),
+            Online::Checking => (dim(OFF), dim("checking")),
+        };
+        let mut line = sides(marker(i == app.row), &format!("  {}", pc.peer.name), row_style(i == app.row), vec![state], width);
+        // The dot keeps its own color.
+        if let Some(name) = line.spans.get_mut(1) {
+            name.content = name.content.trim_start().to_string().into();
+        }
+        line.spans.insert(1, " ".into());
+        line.spans.insert(1, dot);
+        t.push(line);
+    }
+    let pair = app.row >= app.pcs.len();
+    let text = if app.pcs.is_empty() { "Pair a PC" } else { "Pair another PC" };
+    t.push(vec![marker(pair), dim("+ "), Span::styled(text, row_style(pair))].into());
+
+    t.extend([Line::default(), sides("Inbox".bold(), "", DIM, vec![dim(cut_start(&short(&app.inbox), width.saturating_sub(10)))], width)]);
+    let state = match (app.receiving, app.arriving) {
+        (None, _) => Line::default(),
+        (_, true) => vec![ON.fg(ACCENT), " Something is arriving".into()].into(),
+        (Some(false), _) => vec![OFF.fg(Color::Yellow), " Not receiving. Press s to turn it on".into()].into(),
+        _ if app.setup.as_ref().is_some_and(|s| !s.warnings.is_empty()) => {
+            vec![ON.fg(Color::Yellow), " Receiving, but something may block it. See settings".into()].into()
+        }
+        _ => vec![ON.fg(Color::Green), dim(" Ready to receive")].into(),
+    };
+    t.push(state);
+    let left = room.saturating_sub(t.len());
+    match app.arrivals.as_deref() {
+        Some([]) => t.push(Line::styled("  Files that other PCs send appear here", DIM)),
+        Some(all) => t.extend(all.iter().take(left).map(|a| {
+            let size = if a.folder { "folder".into() } else { size(a.size) };
+            sides("  ".into(), &a.name, Style::new(), vec![dim(format!("{size:>9}  {:>12}", ago(a.when)))], width)
+        })),
+        None => {}
+    }
+    let enter = if pair { "pair" } else { "send" };
+    let last = if app.files.is_empty() { ("q", "quit") } else { ("Esc", "cancel") };
+    let mut k = keys(&[("Enter", enter), ("o", "open inbox"), ("s", "settings")]);
+    if !pair {
+        k.extend(keys(&[("p", "pair"), ("x", "remove PC")]));
+    }
+    k.push((last.0, last.1.into()));
+    (t, k)
+}
+
+fn pick(app: &App, p: &Picker, width: usize, room: usize) -> (Lines, Keys) {
+    let place = p.dir.as_deref().map_or("Drives".into(), short);
+    let mut t = vec![title(format!("Send to {}", p.to))];
+    let order = if p.newest { "newest first" } else { "by name" };
+    t.push(sides("".into(), &cut_start(&place, width.saturating_sub(16)), DIM, vec![dim(order)], width));
+    t.push(if p.text.is_empty() {
+        vec!["/ ".fg(ACCENT), dim("type to filter, or drop files on this window")].into()
+    } else {
+        vec!["/ ".fg(ACCENT), cut_start(&p.text, width.saturating_sub(4)).into(), "▌".fg(ACCENT)].into()
+    });
+    t.push(Line::default());
+    let rows = room.saturating_sub(t.len() + 2).max(1);
+    app.page.set(rows);
+    let count = p.entries().len();
+    let first = p.row.saturating_sub(rows / 2).min(count.saturating_sub(rows));
+    for (i, e) in p.entries().enumerate().skip(first).take(rows) {
+        let on = i == p.row;
+        let chosen = p.is_chosen(e);
+        let mark = if chosen { format!("{DONE} ").fg(Color::Green) } else { "  ".into() };
+        let name = if e.folder && p.dir.is_some() { format!("{}\\", e.name) } else { e.name.clone() };
+        let details = if e.folder { String::new() } else { size(e.size) };
+        let when = e.modified.map(ago).unwrap_or_default();
+        let mut line = sides(mark, &name, row_style(on), vec![dim(format!("{details:>9}  {when:>12}"))], width - 2);
+        line.spans.insert(0, marker(on));
+        t.push(line);
+    }
+    if count == 0 {
+        t.push(Line::styled(if p.text.is_empty() { "  This folder is empty" } else { "  Nothing matches" }, DIM));
+    }
+    t.resize(room.saturating_sub(1), Line::default());
+    t.push(if let Some(e) = &p.problem {
+        Line::styled(cut(e, width), Color::Red)
+    } else if !p.chosen.is_empty() {
+        let names: Vec<_> = p.chosen.iter().filter_map(|c| c.file_name()).map(|n| n.to_string_lossy()).collect();
+        let text = format!(" selected: {}", names.join(", "));
+        vec![p.chosen.len().to_string().fg(Color::Green).bold(), cut(&text, width - 4).into()].into()
+    } else if count > rows {
+        Line::styled(format!("{} of {count}", p.row + 1), DIM)
+    } else {
+        Line::default()
+    });
+    let enter = match p.chosen.len() {
+        _ if is_path(&p.text) => "add".into(),
+        _ if p.dir.is_none() => "open".into(),
+        0 => "send this".into(),
+        n => format!("send {}", plural(n, "item")),
+    };
+    let back = if !p.text.is_empty() {
+        "clear"
+    } else if !p.chosen.is_empty() {
+        "unselect"
+    } else {
+        "back"
+    };
+    let sort = if p.newest { "by name" } else { "newest first" };
+    let mut k: Keys = if count == 0 && p.chosen.is_empty() && !is_path(&p.text) { vec![] } else { vec![("Enter", enter)] };
+    if p.dir.is_some() {
+        k.extend(keys(&[("Space", "select"), ("← →", "folders"), ("Tab", sort), ("Ctrl+A", "all")]));
+    }
+    k.push(("Esc", back.into()));
+    (t, k)
+}
+
+fn sending(app: &App, s: &Sending, width: usize) -> (Lines, Keys) {
+    let bar = width.min(64);
+    let mut t = vec![title(format!("Sending to {}", s.to)), Line::styled(cut(&what(&s.files), width), DIM), Line::default()];
+    if s.stopping {
+        t.extend([moving(app, bar), Line::default(), Line::from("Stopping")]);
+        return (t, keys(&[("Esc", "do not wait")]));
+    }
+    if s.meter.total == 0 {
+        let text = if s.start.elapsed() < Duration::from_millis(1500) { "Connecting" } else { "Connecting and reading files" };
+        t.extend([moving(app, bar), Line::default(), Line::styled(text, DIM)]);
+    } else if s.meter.done >= s.meter.total {
+        t.extend([moving(app, bar), Line::default(), Line::styled("Finishing on the other PC", DIM)]);
+    } else {
+        let (full, empty) = look::bar(bar - 6, s.meter.done, s.meter.total);
+        t.push(vec![full.fg(ACCENT), dim(empty), format!(" {:>3}%", s.meter.percent()).bold()].into());
+        t.push(Line::default());
+        t.push(Line::from(cut(&s.meter.details().join("   "), width)));
+    }
+    (t, keys(&[("Esc", "stop")]))
+}
+
+fn done(o: &Outcome, time: Duration, width: usize, room: usize) -> (Lines, Keys) {
+    let nothing = o.saved.iter().all(|s| s.already);
+    let head = if nothing { format!("{} already has everything", o.device) } else { format!("Sent to {}", o.device) };
+    let mut t = vec![Line::from(vec![format!("{DONE} ").fg(Color::Green).bold(), head.bold()])];
+    let secs = time.as_secs_f64();
+    t.push(Line::styled(
+        if nothing {
+            "Nothing had to be sent".into()
+        } else {
+            let speed = if secs > 0.5 { format!(", {}/s", size((o.bytes as f64 / secs) as u64)) } else { String::new() };
+            format!("{}, {} in {secs:.1} s{speed}, {}", plural(o.files, "file"), size(o.bytes), look::network(o.via))
+        },
+        DIM,
+    ));
+    t.push(Line::default());
+    let rows = room.saturating_sub(t.len());
+    let skipped = if o.skipped.is_empty() { 0 } else { (o.skipped.len() + 2).min(rows / 2) };
+    let list = |t: &mut Lines, lines: Lines, rows: usize| {
+        let more = lines.len().saturating_sub(rows);
+        let shown = if more > 0 { rows.saturating_sub(1) } else { rows };
+        let left = lines.len() - shown.min(lines.len());
+        t.extend(lines.into_iter().take(shown));
+        if left > 0 {
+            t.push(Line::styled(format!("  and {left} more"), DIM));
+        }
+    };
+    let saved = o.saved.iter().map(|s| {
+        let name = Path::new(&s.path).file_name().map_or(s.name.clone(), |n| n.to_string_lossy().into_owned());
+        let note = match (s.already, name == s.name) {
+            (true, _) => "already there".to_string(),
+            (_, true) => String::new(),
+            // The name was taken, and nothing is ever replaced.
+            _ => format!("saved as {name}"),
+        };
+        let note = cut(&note, width / 2);
+        sides("  ".into(), &s.name, Style::new(), vec![dim(note)], width)
+    });
+    list(&mut t, saved.collect(), rows - skipped);
+    if skipped > 0 {
+        t.extend([Line::default(), Line::styled(format!("{} left out", plural(o.skipped.len(), "item")), Color::Yellow)]);
+        let lines = o.skipped.iter().map(|(p, why)| {
+            let name = cut(&Path::new(p).file_name().map_or(p.clone(), |n| n.to_string_lossy().into_owned()), width / 3);
+            let why = why.replace("Add --include-secrets to send it", "To send it anyway, select the file itself");
+            let why = cut(&why, width.saturating_sub(name.width() + 4));
+            Line::from(vec!["  ".into(), name.into(), dim(format!("  {why}"))])
+        });
+        list(&mut t, lines.collect(), skipped - 2);
+    }
+    (t, keys(&[("Enter", "done"), ("s", "send more"), ("q", "quit")]))
+}
+
+fn failed(to: &str, files: &[PathBuf], e: &Error, width: usize) -> (Lines, Keys) {
+    let head = match e.kind {
+        Kind::DeviceOffline => format!("{to} did not answer"),
+        Kind::Interrupted | Kind::Checksum => "The transfer was interrupted".into(),
+        Kind::DiskFull => format!("{to} has no room for this"),
+        _ => "This could not be sent".into(),
+    };
+    let mut t = vec![Line::from(head.fg(Color::Red).bold()), Line::styled(cut(&what(files), width), DIM), Line::default()];
+    let help: &[&str] = match e.kind {
+        Kind::DeviceOffline => &[
+            "Is it on, and on the same network or Tailscale?",
+            "Open agentsend there. It should say Ready to receive.",
+            "If it does and this still fails, open its settings and set up the firewall.",
+        ],
+        Kind::Interrupted | Kind::Checksum => &["What arrived is kept. Try again to continue from there."],
+        Kind::NotPaired => &["Pair the two PCs again."],
+        _ => &[],
+    };
+    if e.kind != Kind::DeviceOffline {
+        t.extend(wrapped(&e.message, width, Style::new()));
+        t.push(Line::default());
+    }
+    help.iter().for_each(|h| t.extend(wrapped(h, width, DIM)));
+    (t, keys(&[("Enter", "try again"), ("Esc", "back")]))
+}
+
+fn pair_how(row: usize, width: usize) -> (Lines, Keys) {
+    let mut t =
+        vec![title("Pair two PCs"), Line::styled(cut("Show a code on one PC, and enter it on the other.", width), DIM), Line::default()];
+    for (i, text) in ["Show a code on this PC", "Enter the code from the other PC"].into_iter().enumerate() {
+        t.push(vec![marker(i == row), Span::styled(text, row_style(i == row))].into());
+    }
+    (t, keys(&[("Enter", "choose"), ("Esc", "back")]))
+}
+
+/// Five rows of blocks, large enough to read from across the desk.
+fn big(code: &str) -> Vec<String> {
+    const DIGITS: [[u8; 5]; 10] = [
+        [7, 5, 5, 5, 7],
+        [2, 6, 2, 2, 7],
+        [7, 1, 7, 4, 7],
+        [7, 1, 7, 1, 7],
+        [5, 5, 7, 1, 1],
+        [7, 4, 7, 1, 7],
+        [7, 4, 7, 5, 7],
+        [7, 1, 1, 1, 1],
+        [7, 5, 7, 5, 7],
+        [7, 5, 7, 1, 7],
+    ];
+    let row = |r: usize| {
+        let mut line = String::new();
+        for (i, d) in code.chars().filter_map(|c| c.to_digit(10)).enumerate() {
+            line += if i == 3 { "    " } else { "" };
+            (0..3).rev().for_each(|bit| line += if DIGITS[d as usize][r] >> bit & 1 == 1 { "██" } else { "  " });
+            line += "  ";
+        }
+        line
+    };
+    (0..5).map(row).collect()
+}
+
+fn show_code(app: &App, code: Option<&str>, left: Duration, width: usize) -> (Lines, Keys) {
+    let mut t = vec![title("Enter this code on the other PC"), Line::default()];
+    let Some(code) = code else {
+        t.push(moving(app, width.min(46)));
+        return (t, keys(&[("Esc", "cancel")]));
+    };
+    let blocks = big(code);
+    if blocks[0].width() <= width {
+        t.extend(blocks.into_iter().map(|l| Line::from(l.fg(ACCENT))));
+    } else {
+        t.push(Line::from(format!("{} {}", &code[..3], &code[3..]).fg(ACCENT).bold()));
+    }
+    let secs = left.as_secs();
+    t.extend([Line::default(), Line::from(format!("Waiting for the other PC   {}:{:02}", secs / 60, secs % 60)), Line::default()]);
+    t.extend(wrapped("There, open agentsend and choose Pair, then Enter the code.", width, DIM));
+    let ips: Vec<String> = crate::net::main_addresses().iter().map(ToString::to_string).collect();
+    if !ips.is_empty() {
+        t.extend(wrapped(&format!("If it does not find this PC, it can use the address {}", ips.join(" or ")), width, DIM));
+    }
+    (t, keys(&[("Esc", "cancel")]))
+}
+
+fn enter_code(app: &App, e: &Enter, width: usize) -> (Lines, Keys) {
+    let mut t = vec![title("Enter the code from the other PC"), Line::default()];
+    let mut boxes = vec![];
+    for i in 0..6 {
+        if i == 3 {
+            boxes.push("  ".into());
+        }
+        boxes.push(match e.code.chars().nth(i) {
+            Some(c) => format!(" {c} ").fg(ACCENT).bold(),
+            None if i == e.code.len() && !e.at_address && !e.busy => " _ ".fg(ACCENT),
+            None => dim(" _ "),
+        });
+    }
+    t.extend([boxes.into(), Line::default()]);
+    if e.at_address || !e.address.is_empty() {
+        let cursor = if e.at_address { "▌".fg(ACCENT) } else { "".into() };
+        t.extend([vec![dim("IP address  "), e.address.clone().into(), cursor].into(), Line::default()]);
+    }
+    if e.busy {
+        t.extend([moving(app, width.min(46)), Line::default(), Line::styled("Looking for the other PC", DIM)]);
+    } else if let Some(p) = &e.problem {
+        t.extend(wrapped(p, width, Style::new().fg(Color::Red)));
+    } else {
+        t.extend(wrapped("On the other PC, open agentsend, choose Pair, then Show a code.", width, DIM));
+    }
+    let tab = if e.at_address { "back to the code" } else { "use an IP address" };
+    (t, if e.busy { keys(&[("Esc", "cancel")]) } else { keys(&[("Tab", tab), ("Esc", "cancel")]) })
+}
+
+fn settings(app: &App, row: usize, busy: Option<&'static str>, width: usize) -> (Lines, Keys) {
+    let mut t = vec![title("Settings"), Line::default()];
+    let state = |v: Option<bool>, yes: &'static str, no: &'static str| match v {
+        Some(true) => yes.fg(Color::Green),
+        Some(false) => no.fg(Color::Yellow),
+        None => dim("checking"),
+    };
+    let setup = app.setup.as_ref();
+    let rows = [
+        ("Receive files", state(app.receiving, "on", "off")),
+        ("Firewall and start at login", state(setup.map(|s| s.login), "set up", "not set up")),
+        ("Send to menu in Explorer", setup.map_or(dim("checking"), |s| if s.menu { "on".fg(Color::Green) } else { dim("off") })),
+        ("Inbox", dim(cut_start(&short(&app.inbox), width.saturating_sub(12)))),
+    ];
+    for (i, (name, value)) in rows.into_iter().enumerate() {
+        t.push(sides(marker(i == row), name, row_style(i == row), vec![value], width));
+    }
+    t.push(Line::default());
+    if let Some(b) = busy {
+        t.extend([moving(app, width.min(46)), Line::default(), Line::from(b)]);
+    } else {
+        let help = match row {
+            0 => "Lets your paired PCs send files here while this PC is on.",
+            1 => "Lets other PCs reach this one, and starts receiving when you log in. Windows asks for admin approval.",
+            2 => "Shows your paired PCs when you right-click a file and choose Send to.",
+            _ => "Opens the folder where files arrive.",
+        };
+        t.extend(wrapped(help, width, DIM));
+        for w in setup.iter().flat_map(|s| &s.warnings) {
+            t.push(Line::default());
+            t.extend(wrapped(&for_app(w), width, Style::new().fg(Color::Yellow)));
+        }
+    }
+    let enter = if row == 3 { "open" } else { "change" };
+    (t, if busy.is_some() { keys(&[("Esc", "back")]) } else { keys(&[("Enter", enter), ("Esc", "back")]) })
+}
+
+/// Warnings name a command. Here the same thing is a row in the list.
+fn for_app(warning: &str) -> String {
+    let here = "Choose Firewall and start at login above";
+    warning.replace("Run `agentsend receive --install` once", here).replace("Run `agentsend receive --install` again", here)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::{Arrival, Msg, Setup};
+    use crate::config::{Config, Peer};
+    use crate::send::Saved;
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use std::time::{Instant, SystemTime};
+
+    fn app(home: &Path) -> App {
+        let config = Config { home: home.into() };
+        for (id, name) in [("1", "laptop"), ("2", "living-room")] {
+            let peer = Peer { id: id.into(), name: name.into(), fingerprint: String::new(), addresses: vec![] };
+            config.add_peer(peer).unwrap();
+        }
+        let mut app = App::new(config, vec![], std::sync::mpsc::channel().0).unwrap();
+        app.name = "desktop".into();
+        app.inbox = PathBuf::from(r"C:\Users\someone\Downloads\agentsend");
+        app.message(Msg::Online("1".into(), Online::Yes("lan")));
+        app.message(Msg::Online("2".into(), Online::No));
+        app.receiving = Some(true);
+        let day = Duration::from_secs(86_400);
+        let arrival = |name: &str, folder, size, back| Arrival { name: name.into(), folder, size, when: SystemTime::now() - back };
+        app.arrivals = Some(vec![
+            arrival("holiday photos", true, 0, Duration::from_secs(130)),
+            arrival("a very long name that goes on and on 日本語のファイル名 and still does not end here.pdf", false, 2_500_000, day),
+        ]);
+        app.setup = Some(Setup { warnings: vec![], login: true, menu: false });
+        app
+    }
+
+    fn text(app: &App, width: u16, height: u16) -> String {
+        let mut t = Terminal::new(TestBackend::new(width, height)).unwrap();
+        t.draw(|f| draw(f, app)).unwrap();
+        let b = t.backend().buffer();
+        let line = |y| (0..width).map(|x| b[(x, y)].symbol()).collect::<String>().trim_end().to_string() + "\n";
+        (0..height).map(line).collect()
+    }
+
+    fn sending_with(done: u64, stopping: bool) -> Screen {
+        let mut meter = look::Meter::default();
+        let now = Instant::now();
+        if done > 0 {
+            meter.add(now - Duration::from_secs(2), done / 2, 1_000_000_000);
+            meter.add(now, done, 1_000_000_000);
+        }
+        Screen::Sending(Sending { to: "laptop".into(), files: vec!["a.zip".into(), "b".into()], meter, start: now, stopping })
+    }
+
+    fn screens(files: &Path) -> Vec<(&'static str, Screen)> {
+        let saved = |name: &str, path: &str, already| Saved { name: name.into(), path: path.into(), already };
+        let outcome = |saved| Outcome {
+            saved,
+            device: "laptop".into(),
+            via: "lan",
+            files: 14,
+            bytes: 620_000_000,
+            bytes_sent: 1,
+            skipped: vec![(r"C:\x\.env".into(), "looks like a secret. Add --include-secrets to send it".into())],
+        };
+        let mut picker = Picker::new("laptop", Some(files.into()));
+        picker.chosen = vec![files.join("clip 1.mp4"), files.join("videos")];
+        let mut typed = Picker::new("laptop", Some(files.into()));
+        typed.paste("nothing like this");
+        let failed = |kind, text: &str| Screen::Failed { to: "laptop".into(), files: vec!["a.zip".into()], error: Error::new(kind, text) };
+        let enter = |code: &str, address: &str, busy, problem: Option<&str>| {
+            Screen::EnterCode(Enter {
+                code: code.into(),
+                address: address.into(),
+                at_address: false,
+                busy,
+                problem: problem.map(Into::into),
+            })
+        };
+        let peer = Peer { id: "1".into(), name: "laptop".into(), fingerprint: String::new(), addresses: vec![] };
+        vec![
+            ("home", Screen::Home),
+            ("remove", Screen::Remove(peer)),
+            ("pick", Screen::Pick(picker)),
+            ("pick nothing", Screen::Pick(typed)),
+            ("drives", Screen::Pick(Picker::new("laptop", None))),
+            ("connecting", sending_with(0, false)),
+            ("sending", sending_with(620_000_000, false)),
+            ("finishing", sending_with(1_000_000_000, false)),
+            ("stopping", sending_with(5, true)),
+            (
+                "done",
+                Screen::Done(
+                    outcome(vec![
+                        saved("photo.jpg", r"C:\in\photo (2).jpg", false),
+                        saved("videos", r"C:\in\videos", false),
+                        saved("notes.txt", r"C:\in\notes.txt", true),
+                    ]),
+                    Duration::from_millis(5900),
+                ),
+            ),
+            ("done many", Screen::Done(outcome((0..60).map(|i| saved(&format!("file {i}"), "x", true)).collect()), Duration::ZERO)),
+            ("offline", failed(Kind::DeviceOffline, "laptop did not answer")),
+            ("disk full", failed(Kind::DiskFull, "laptop: not enough disk space there: 1200 MB needed")),
+            ("pair", Screen::PairHow(0)),
+            ("code soon", Screen::ShowCode { code: None, left: Duration::ZERO }),
+            ("code", Screen::ShowCode { code: Some("482913".into()), left: Duration::from_secs(107) }),
+            ("enter", enter("482", "", false, None)),
+            ("enter busy", enter("482913", "192.168.1.20", true, None)),
+            ("enter wrong", enter("", "", false, Some("That code is not right. Check it on the other PC"))),
+            ("settings", Screen::Settings { row: 1, busy: None }),
+            ("settings busy", Screen::Settings { row: 0, busy: Some("Starting") }),
+        ]
+    }
+
+    #[test]
+    fn every_screen_fits_every_window() {
+        let (home, files) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        std::fs::create_dir(files.path().join("videos")).unwrap();
+        (0..40).for_each(|i| std::fs::write(files.path().join(format!("clip {i}.mp4")), "x").unwrap());
+        let mut app = app(home.path());
+        let mut book = String::new();
+        for (name, screen) in screens(files.path()) {
+            app.screen = screen;
+            let shown = text(&app, 80, 24);
+            book += &format!("==== {name}\n{shown}");
+            // The way out is always visible.
+            let out = shown.lines().nth(22).unwrap();
+            assert!(["Esc", "q quit", "n keep"].iter().any(|k| out.contains(k)), "{name}:\n{shown}");
+            for (w, h) in [(1, 1), (20, 5), (44, 14), (60, 16), (120, 30), (250, 70)] {
+                let shown = text(&app, w, h);
+                if w >= 44 {
+                    let out = shown.lines().nth(usize::from(h) - 2).unwrap();
+                    assert!(["Esc", "q quit", "n keep"].iter().any(|k| out.contains(k)), "{name} at {w}x{h}:\n{shown}");
+                }
+                if w == 44 {
+                    book += &format!("---- {name}, small\n{shown}");
+                }
+            }
+        }
+        // For looking at them: set this to a file.
+        if let Some(to) = std::env::var_os("AGENTSEND_TEST_SCREENS") {
+            std::fs::write(to, book).unwrap();
+        }
+    }
+
+    #[test]
+    fn home_says_what_matters() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = app(dir.path());
+        let shown = text(&a, 80, 24);
+        for part in ["laptop", "online, local network", "offline", "Ready to receive", "holiday photos", "2 min ago", "1 day ago"] {
+            assert!(shown.contains(part), "{part}:\n{shown}");
+        }
+        a.receiving = Some(false);
+        assert!(text(&a, 80, 24).contains("Not receiving"));
+        a.files = vec!["report.pdf".into()];
+        assert!(text(&a, 80, 24).contains("Send report.pdf to"));
+        // Many PCs do not push the rest away, and the selected one stays visible.
+        for i in 10..40 {
+            let peer = Peer { id: i.to_string(), name: format!("pc-{i}"), fingerprint: String::new(), addresses: vec![] };
+            a.pcs.push(crate::app::Pc { peer, online: Online::No });
+        }
+        a.row = 25;
+        let shown = text(&a, 80, 24);
+        assert!(shown.contains("› ○ pc-33") && shown.contains("Not receiving"), "{shown}");
+    }
+
+    #[test]
+    fn text_is_cut_by_columns() {
+        assert_eq!((cut("short", 5), cut("longer", 5), cut("日本語", 5)), ("short".into(), "long…".into(), "日本…".into()));
+        assert_eq!((cut_start("C:/a/b/c", 5), cut("x", 0)), ("…/b/c".into(), String::new()));
+        assert_eq!(wrap("one two three", 7), ["one two", "three"]);
+    }
+}

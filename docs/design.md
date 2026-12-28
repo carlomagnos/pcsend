@@ -4,7 +4,7 @@ agentsend sends files and folders to another PC you own, over LAN or Tailscale. 
 
 ## Scope
 
-`send`, `devices`, `menu`, `pair` and `receive`, on 64-bit Windows.
+The app, and the commands `send`, `devices`, `menu`, `pair` and `receive`, on 64-bit Windows.
 
 Not included: syncing folders, Git history, phones, macOS and Linux. An earlier version synced projects too. It was removed because Git and GitHub do that well, and it was the only part that could change or delete existing files. Commit `c0439ef` is the last one that has it.
 
@@ -23,6 +23,16 @@ Each file or folder that is named is one item:
 Small files travel in batches. Data is compressed when that helps. Both versions of a changed file are cut where their content says so, so an insertion only changes the pieces around it.
 
 An interrupted transfer keeps what arrived, and the next one continues from there. That includes a large file that was cut off, whose whole content is verified at the end.
+
+## The app
+
+It opens when agentsend is run without a command in a terminal, or when `send` gets files but no PC. With `--json`, or if input or output is not a terminal, it never opens.
+
+- Slow work runs on other threads, which report with a `Msg`. Only `app.rs` changes the state, and `view.rs` only draws it.
+- Each transfer or pairing has a number, so late results of an abandoned one are ignored.
+- Stopping a transfer makes its progress callback return an error. What arrived is kept, so sending again continues.
+- It uses the terminal's own 16 colors, respects `NO_COLOR`, and only uses symbols that old Windows console fonts have.
+- Terminals type the path of a file that is dropped on them. The picker recognises paths that arrive at once and selects them.
 
 ## Safety
 
@@ -43,6 +53,8 @@ An interrupted transfer keeps what arrived, and the next one continues from ther
 | File | Responsibility |
 |---|---|
 | `cli.rs`, `main.rs` | Arguments, output, exit codes |
+| `app.rs`, `view.rs`, `picker.rs` | The app: state and keys, drawing, choosing files |
+| `look.rs` | Sizes, times, colors and the progress line |
 | `config.rs` | Settings, identity, paired PCs |
 | `tls.rs`, `net.rs` | Encryption, finding and connecting to a PC |
 | `pair.rs` | Pairing |

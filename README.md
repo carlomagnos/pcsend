@@ -12,7 +12,8 @@ Sent 1 file (2.5 MB) to laptop over lan in 0.1 s.
 - **Fast.** Files that are already there are not sent again. If a large file changed, only the changed parts are sent.
 - **Private.** Everything is encrypted, and only PCs you paired can connect.
 - **Reliable.** Every file is checked on arrival, and interrupted transfers continue where they stopped.
-- **Made for scripts and AI agents.** No questions, JSON output and clear exit codes.
+- **An app in your terminal.** Run `agentsend` to pair, choose files and watch progress without typing commands.
+- **Made for scripts and AI agents.** Commands ask no questions, can print JSON, and have clear exit codes.
 
 > **Status:** early version. Keep a separate backup of anything important.
 
@@ -27,6 +28,18 @@ Or build it with [Rust](https://rustup.rs) 1.89 or newer:
 ```powershell
 cargo install --git https://github.com/carlomagnos/agentsend
 ```
+
+## The app
+
+Run `agentsend` without a command on both PCs:
+
+1. Press `s`, choose **Firewall and start at login**, and approve it. Do this on each PC that receives.
+2. Choose **Pair a PC**. Show a code on one PC and enter it on the other.
+3. Choose a PC, then the files. Type to filter, press `Space` to select several, or drop files on the window.
+
+The keys you can use are always at the bottom. `agentsend send photo.jpg`, without a PC, opens the app to choose one.
+
+Everything can also be done with commands, as shown below.
 
 ## Set up once
 

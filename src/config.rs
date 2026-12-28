@@ -14,7 +14,7 @@ pub struct Settings {
     pub port: Option<u16>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Peer {
     pub id: String,
     pub name: String,
@@ -29,6 +29,7 @@ pub struct Identity {
     pub fingerprint: String,
 }
 
+#[derive(Clone)]
 pub struct Config {
     pub home: PathBuf,
 }
@@ -106,22 +107,37 @@ impl Config {
         self.load("peers.json")
     }
 
-    pub fn save_peers(&self, peers: &[Peer]) -> Result<()> {
-        self.save("peers.json", &peers)
+    /// Changes the list as one step. Otherwise two programs could undo each
+    /// other's change, and bring back a PC that was just removed.
+    fn change_peers<T>(&self, change: impl FnOnce(&mut Vec<Peer>) -> T) -> Result<T> {
+        let lock = std::fs::File::options().create(true).truncate(false).write(true).open(self.home.join("peers.lock"));
+        let lock = lock.context("cannot lock the list of PCs")?;
+        lock.lock().context("cannot lock the list of PCs")?;
+        let old = self.peers()?;
+        let mut new = old.clone();
+        let result = change(&mut new);
+        if new != old {
+            self.save("peers.json", &new)?;
+        }
+        Ok(result)
     }
 
     pub fn add_peer(&self, mut peer: Peer) -> Result<Peer> {
-        let mut peers = self.peers()?;
-        peers.retain(|p| p.id != peer.id);
-        let base = peer.name.clone();
-        let mut n = 2;
-        while peers.iter().any(|p| p.name == peer.name) {
-            peer.name = format!("{base}-{n}");
-            n += 1;
-        }
-        peers.push(peer.clone());
-        self.save_peers(&peers)?;
-        Ok(peer)
+        self.change_peers(|peers| {
+            peers.retain(|p| p.id != peer.id);
+            let base = peer.name.clone();
+            let mut n = 2;
+            while peers.iter().any(|p| p.name == peer.name) {
+                peer.name = format!("{base}-{n}");
+                n += 1;
+            }
+            peers.push(peer.clone());
+            peer
+        })
+    }
+
+    pub fn remove_peer(&self, id: &str) -> Result<()> {
+        self.change_peers(|peers| peers.retain(|p| p.id != id))
     }
 
     pub fn find_peer(&self, wanted: &str) -> Result<Peer> {
@@ -139,17 +155,16 @@ impl Config {
 
     /// Moves an address that worked to the front.
     pub fn remember_address(&self, id: &str, address: &str) -> Result<()> {
-        let mut peers = self.peers()?;
-        if let Some(p) = peers.iter_mut().find(|p| p.id == id) {
-            if p.addresses.first().map(String::as_str) == Some(address) {
-                return Ok(());
-            }
-            p.addresses.retain(|a| a != address);
-            p.addresses.insert(0, address.into());
-            p.addresses.truncate(8);
-            self.save_peers(&peers)?;
+        if self.peers()?.iter().any(|p| p.id == id && p.addresses.first().map(String::as_str) == Some(address)) {
+            return Ok(());
         }
-        Ok(())
+        self.change_peers(|peers| {
+            if let Some(p) = peers.iter_mut().find(|p| p.id == id) {
+                p.addresses.retain(|a| a != address);
+                p.addresses.insert(0, address.into());
+                p.addresses.truncate(8);
+            }
+        })
     }
 
     /// Loads this PC's key, creating it on first use.
@@ -196,4 +211,28 @@ pub fn random_hex(bytes: usize) -> String {
     let mut buf = vec![0u8; bytes];
     getrandom::fill(&mut buf).expect("Windows random generator failed");
     buf.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn changes_to_the_list_of_pcs_are_not_lost() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config { home: dir.path().into() };
+        let peer = |n: usize| Peer { id: format!("id{n}"), name: "pc".into(), fingerprint: String::new(), addresses: vec![] };
+        config.add_peer(peer(99)).unwrap();
+        std::thread::scope(|s| {
+            for n in 0..8 {
+                let config = &config;
+                s.spawn(move || config.add_peer(peer(n)).unwrap());
+                s.spawn(move || config.remember_address("id99", &format!("10.0.0.{n}:1")).unwrap());
+            }
+            s.spawn(|| config.remove_peer("id99").unwrap());
+        });
+        let mut ids: Vec<String> = config.peers().unwrap().into_iter().map(|p| p.id).collect();
+        ids.sort();
+        assert_eq!(ids, (0..8).map(|n| format!("id{n}")).collect::<Vec<_>>());
+    }
 }

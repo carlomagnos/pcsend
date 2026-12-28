@@ -22,6 +22,12 @@ pub fn lock(data: &Path) -> Result<Lock> {
     }
 }
 
+/// True while something arrives. Holds the lock for a moment only, and the receiver waits for that.
+pub fn arriving(data: &Path) -> bool {
+    let file = File::options().write(true).open(data.join("lock"));
+    file.is_ok_and(|f| matches!(f.try_lock(), Err(std::fs::TryLockError::WouldBlock)))
+}
+
 /// Folder with verified incoming content.
 pub struct Staging {
     pub dir: PathBuf,

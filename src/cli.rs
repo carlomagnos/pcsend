@@ -1,11 +1,12 @@
 //! Commands, output and exit codes.
 
-use crate::config::{Config, Peer};
+use crate::config::Config;
 use crate::error::{Error, Kind, Result, err};
-use crate::{menu, net, pair, send, service};
+use crate::look::{self, DONE, OFF, ON, Paint, Progress, paint, plural, size};
+use crate::{app, menu, net, pair, send, service};
 use clap::{Args, Parser, Subcommand};
 use serde_json::{Value, json};
-use std::io::Write;
+use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -18,8 +19,17 @@ const EXIT_CODES: &str = "Exit codes:
   5  cannot read the source    12  busy (retry later)
   6  the other disk is full";
 
+const STYLES: clap::builder::Styles = {
+    use clap::builder::styling::{AnsiColor, Styles};
+    Styles::styled()
+        .header(AnsiColor::Cyan.on_default().bold())
+        .usage(AnsiColor::Cyan.on_default().bold())
+        .literal(AnsiColor::Cyan.on_default())
+};
+
 #[derive(Parser)]
-#[command(version, about, after_help = EXIT_CODES)]
+#[command(version, about, after_help = EXIT_CODES, styles = STYLES)]
+#[command(before_help = "Run agentsend without a command to open the app")]
 struct Cli {
     /// Print one JSON object instead of text
     #[arg(long, global = true)]
@@ -132,7 +142,16 @@ fn output(json: Value, text: impl Into<String>) -> Result<Output> {
     Ok(Output { json, text: text.into(), code: 0 })
 }
 
+/// True if a person is looking, and not a script or an agent.
+fn in_terminal() -> bool {
+    std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
+}
+
 pub fn main() -> i32 {
+    if std::env::args_os().len() == 1 && in_terminal() {
+        let done = Config::open().and_then(|c| app::run(c, vec![]));
+        return finish(false, done.and_then(|_| output(json!({}), "")));
+    }
     let wants_json = std::env::args().any(|a| a == "--json");
     let cli = match Cli::try_parse() {
         Ok(c) => c,
@@ -183,11 +202,16 @@ fn finish(json: bool, result: Result<Output>) -> i32 {
                 let v = json!({"ok": false, "error": e.kind, "message": e.message, "retryable": e.kind.retryable()});
                 let _ = writeln!(out, "{v}");
             } else {
-                eprintln!("error: {e}");
+                eprintln!("{} {e}", paint(Paint::Bad, "error:"));
             }
             e.kind.exit_code()
         }
     }
+}
+
+/// A symbol before a line. Left out where a program may read the text.
+fn dot(p: Paint, symbol: &str) -> String {
+    if look::colors() { format!("{} ", paint(p, symbol)) } else { String::new() }
 }
 
 fn list_devices(config: &Config) -> Result<Output> {
@@ -199,11 +223,12 @@ fn list_devices(config: &Config) -> Result<Output> {
     });
     let list: Vec<Value> =
         peers.iter().zip(&online).map(|(p, o)| json!({"name": p.name, "id": p.id, "online": o.is_some(), "via": o})).collect();
-    let mut text: String = peers
-        .iter()
-        .zip(&online)
-        .map(|(p, o)| format!("{}  {}\n", p.name, o.map_or("offline".into(), |v| format!("online ({v})"))))
-        .collect();
+    let longest = peers.iter().map(|p| p.name.len()).max().unwrap_or(0);
+    let line = |(p, o): (&crate::config::Peer, &Option<&str>)| match o {
+        Some(via) => format!("{}{:longest$}  {}\n", dot(Paint::Good, ON), p.name, paint(Paint::Dim, format!("online ({via})"))),
+        None => format!("{}{:longest$}  {}\n", dot(Paint::Dim, OFF), p.name, paint(Paint::Dim, "offline")),
+    };
+    let mut text: String = peers.iter().zip(&online).map(line).collect();
     if peers.is_empty() {
         text = "No paired PCs yet. Run `agentsend pair`".into();
     }
@@ -223,57 +248,40 @@ fn run_menu(config: &Config, a: MenuArgs) -> Result<Output> {
     output(json!({"devices": names, "folder": folder}), text)
 }
 
-fn size(bytes: u64) -> String {
-    match bytes {
-        0..1_000_000 => format!("{:.0} KB", (bytes as f64 / 1e3).ceil()),
-        1_000_000..1_000_000_000 => format!("{:.1} MB", bytes as f64 / 1e6),
-        _ => format!("{:.2} GB", bytes as f64 / 1e9),
-    }
-}
-
-/// Shows progress on one line, in a terminal only.
-struct Progress {
-    start: Instant,
-    last: Option<Instant>,
-    on: bool,
-}
-
-impl Progress {
-    fn show(&mut self, done: u64, total: u64) {
-        let slow = self.start.elapsed() > Duration::from_millis(500);
-        if !self.on || !slow || self.last.is_some_and(|l| l.elapsed() < Duration::from_millis(200)) {
-            return;
-        }
-        self.last = Some(Instant::now());
-        let speed = done as f64 / self.start.elapsed().as_secs_f64();
-        let percent = (done * 100).checked_div(total).unwrap_or(100);
-        eprint!("\r{percent:3}%  {} of {}, {}/s        ", size(done), size(total), size(speed as u64));
-    }
-
-    fn clear(&self) {
-        if self.last.is_some() {
-            eprint!("\r{:60}\r", "");
-        }
-    }
+/// True if every argument is a file, so the PC is still missing.
+fn no_device(config: &Config, what: &[PathBuf]) -> Result<bool> {
+    let Some(last) = what.last() else { return Ok(false) };
+    let name = last.to_string_lossy();
+    let paired = config.peers()?.iter().any(|p| p.name.eq_ignore_ascii_case(&name) || p.id == name);
+    Ok(!paired && what.iter().all(|w| w.exists()))
 }
 
 fn run_send(config: &Config, mut a: SendArgs, json: bool) -> Result<Output> {
-    use std::io::IsTerminal;
     let started = Instant::now();
+    if a.to.is_none() && !json && in_terminal() && a.address.is_none() && !a.include_secrets && no_device(config, &a.what)? {
+        app::run(config.clone(), a.what)?;
+        return output(json!({}), "");
+    }
     let last = |a: &mut SendArgs| a.what.pop().unwrap_or_default().to_string_lossy().into_owned();
     let device = a.to.take().unwrap_or_else(|| last(&mut a));
     if a.what.is_empty() {
         return err(Kind::Usage, "say what to send and where, for example: agentsend send photo.jpg laptop");
     }
-    let mut progress = Progress { start: started, last: None, on: !json && std::io::stderr().is_terminal() };
-    let result =
-        send::send(config, &a.what, &device, a.address.as_deref(), a.include_secrets, &mut |done, total| progress.show(done, total));
+    let mut progress = Progress::new(!json);
+    let result = send::send(config, &a.what, &device, a.address.as_deref(), a.include_secrets, &mut |done, total| {
+        progress.show(done, total);
+        Ok(())
+    });
     progress.clear();
     let o = result?;
     let seconds = started.elapsed().as_secs_f64();
-    let mut text: String =
-        o.saved.iter().map(|s| format!("{} -> {}{}\n", s.name, s.path, if s.already { " (already there)" } else { "" })).collect();
-    o.skipped.iter().for_each(|(p, why)| text += &format!("Skipped {p}: {why}\n"));
+    let line = |s: &send::Saved| {
+        let arrow = paint(Paint::Dim, format!("-> {}{}", s.path, if s.already { " (already there)" } else { "" }));
+        format!("{} {arrow}\n", s.name)
+    };
+    let mut text: String = o.saved.iter().map(line).collect();
+    o.skipped.iter().for_each(|(p, why)| text += &format!("{} {p}: {why}\n", paint(Paint::Warn, "Skipped")));
+    text += &dot(Paint::Good, DONE);
     if o.saved.iter().all(|s| s.already) {
         text += &format!("{} already has everything. Nothing was sent.\n", o.device);
     } else {
@@ -296,8 +304,7 @@ fn run_pair(config: &Config, a: PairArgs, json: bool) -> Result<Output> {
     }
     if let Some(name) = a.remove {
         let peer = config.find_peer(&name)?;
-        let rest: Vec<Peer> = config.peers()?.into_iter().filter(|p| p.id != peer.id).collect();
-        config.save_peers(&rest)?;
+        config.remove_peer(&peer.id)?;
         return output(json!({"removed": peer.name}), format!("{} can no longer send to this PC", peer.name));
     }
     if let Some(name) = a.name {
@@ -307,17 +314,40 @@ fn run_pair(config: &Config, a: PairArgs, json: bool) -> Result<Output> {
     }
     let peer = match a.code {
         Some(code) => pair::join(config, &code, a.address.as_deref(), a.with.as_deref())?,
-        None => pair::host(config, |code| {
+        None => host(config, json)?,
+    };
+    output(json!({"paired": peer.name, "id": peer.id}), format!("Paired with {}", paint(Paint::Good, &peer.name)))
+}
+
+/// Shows a code, and in a terminal also the time left.
+fn host(config: &Config, json: bool) -> Result<crate::config::Peer> {
+    let live = !json && look::colors() && std::io::stderr().is_terminal();
+    let mut shown = u64::MAX;
+    let result = pair::host(
+        config,
+        |code| {
             let mut out = std::io::stdout();
             let _ = if json {
                 writeln!(out, "{}", json!({"event": "code", "code": code, "expires_seconds": 120}))
             } else {
-                writeln!(out, "Code: {code}\nOn the other PC, run: agentsend pair {code}\nWaiting up to 2 minutes...")
+                let command = paint(Paint::Accent, format!("agentsend pair {code}"));
+                let wait = if live { "" } else { "\nWaiting up to 2 minutes..." };
+                writeln!(out, "Code: {}\nOn the other PC, run: {command}{wait}", paint(Paint::Bold, code))
             };
             let _ = out.flush();
-        })?,
-    };
-    output(json!({"paired": peer.name, "id": peer.id}), format!("Paired with {}", peer.name))
+        },
+        |left| {
+            if live && left.as_secs() != shown {
+                shown = left.as_secs();
+                eprint!("\rWaiting  {}:{:02}\x1b[K", shown / 60, shown % 60);
+            }
+            true
+        },
+    );
+    if live {
+        eprint!("\r\x1b[K");
+    }
+    result
 }
 
 fn run_receive(config: &Config, a: ReceiveArgs) -> Result<Output> {
@@ -367,11 +397,16 @@ fn run_receive(config: &Config, a: ReceiveArgs) -> Result<Output> {
     let inbox = config.inbox()?.display().to_string();
     let login = service::starts_at_login();
     let mut text = match &running {
-        Some(r) => format!("Receiving on port {}{}\nFiles arrive in {inbox}\n", r.port, if already { " (already running)" } else { "" },),
-        None => "Not receiving\n".to_string(),
+        Some(r) => format!(
+            "{}Receiving on port {}{}\nFiles arrive in {inbox}\n",
+            dot(Paint::Good, ON),
+            r.port,
+            if already { " (already running)" } else { "" }
+        ),
+        None => format!("{}Not receiving\n", dot(Paint::Warn, OFF)),
     };
     text += if login { "Starts at login\n" } else { "Does not start at login\n" };
-    warnings.iter().for_each(|w| text += &format!("warning: {w}\n"));
+    warnings.iter().for_each(|w| text += &format!("{} {w}\n", paint(Paint::Warn, "warning:")));
     output(
         json!({
             "running": running.is_some(), "already_running": already, "inbox": inbox,
@@ -380,8 +415,4 @@ fn run_receive(config: &Config, a: ReceiveArgs) -> Result<Output> {
         }),
         text,
     )
-}
-
-fn plural(n: usize, one: &str) -> String {
-    if n == 1 { format!("1 {one}") } else { format!("{n} {one}s") }
 }

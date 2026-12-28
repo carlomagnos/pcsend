@@ -117,7 +117,8 @@ fn answer(conn: &mut Conn, config: &Config, id: &Identity, code: &str, wrong: &A
 }
 
 /// Shows a code through `show` and waits for the other PC to enter it.
-pub fn host(config: &Config, show: impl FnOnce(&str)) -> Result<Peer> {
+/// `wait` gets the time left again and again, and ends the wait by returning false.
+pub fn host(config: &Config, show: impl FnOnce(&str), mut wait: impl FnMut(Duration) -> bool) -> Result<Peer> {
     let id = Arc::new(config.identity()?);
     let tls = tls::server(&id, Trust::Anyone)?;
     let listener = net::listen(port())?;
@@ -131,7 +132,10 @@ pub fn host(config: &Config, show: impl FnOnce(&str)) -> Result<Peer> {
     let one = Arc::new(Mutex::new(()));
     let end = Instant::now() + lifetime();
     let mut open = 0;
-    while Instant::now() < end {
+    while let Some(left) = end.checked_duration_since(Instant::now()) {
+        if !wait(left) {
+            return err(Kind::Pairing, "stopped");
+        }
         if let Ok((sock, addr)) = listener.accept()
             && net::allowed(addr.ip())
             && open < 32

@@ -131,7 +131,7 @@ fn read_all(sources: &[&Source]) -> Result<Vec<FileEntry>> {
 }
 
 /// Reads and sends small files at the same time. Returns every file, in order.
-fn read_ahead(conn: &mut Conn, items: &[Listed], progress: &mut dyn FnMut(u64)) -> Result<Vec<Vec<FileEntry>>> {
+fn read_ahead(conn: &mut Conn, items: &[Listed], progress: &mut dyn FnMut(u64) -> Result<()>) -> Result<Vec<Vec<FileEntry>>> {
     let everything = items.iter().enumerate().flat_map(|(i, item)| item.files.iter().map(move |f| (i, f)));
     let (small, large): (Vec<_>, Vec<_>) = everything.partition(|(_, f)| f.size <= SMALL);
     let mut groups: Vec<&[(usize, &Source)]> = vec![];
@@ -166,7 +166,7 @@ fn read_ahead(conn: &mut Conn, items: &[Listed], progress: &mut dyn FnMut(u64)) 
                 for (item, f) in entries {
                     read[item].insert(f.path.clone(), f);
                 }
-                progress(size);
+                progress(size)?;
                 transfer::stopped(conn)
             },
         )?;
@@ -236,13 +236,14 @@ fn inside(
     Ok(())
 }
 
+/// `progress` gets the bytes done and in total. An error from it stops the transfer.
 pub fn send(
     config: &Config,
     what: &[PathBuf],
     device: &str,
     address: Option<&str>,
     secrets: bool,
-    progress: &mut dyn FnMut(u64, u64),
+    progress: &mut dyn FnMut(u64, u64) -> Result<()>,
 ) -> Result<Outcome> {
     let peer = config.find_peer(device)?;
     let id = config.identity()?;
@@ -277,7 +278,7 @@ pub fn send(
     let read: Result<Vec<Vec<FileEntry>>> = if ahead {
         read_ahead(&mut conn, &listed, &mut |size| {
             done += size;
-            progress(done, total);
+            progress(done, total)
         })
     } else {
         listed.iter().map(|i| read_all(&i.files.iter().collect::<Vec<_>>())).collect()
@@ -309,9 +310,14 @@ pub fn send(
         _ => return err(Kind::Rejected, "unexpected answer"),
     };
     let by_hash = sources.iter().map(|(h, f)| (*h, f)).collect();
-    let sent =
-        transfer::send_files(&mut conn, &by_hash, &plan.need, &plan.partial, &plan.sketches, &mut |d, t| progress(done + d, done + t))
-            .and_then(|_| conn.send(&Transfer::Commit));
+    let mut last = (done, total);
+    let sent = transfer::send_files(&mut conn, &by_hash, &plan.need, &plan.partial, &plan.sketches, &mut |d, t| {
+        last = (done + d, done + t);
+        progress(last.0, last.1)
+    })
+    // The last chance to stop, even if nothing had to be sent.
+    .and_then(|_| progress(last.0, last.1))
+    .and_then(|_| conn.send(&Transfer::Commit));
     if let Err(e) = sent {
         return Err(transfer::their_reason(&mut conn, e, there));
     }
@@ -537,10 +543,13 @@ fn receive_ahead(conn: &mut Conn, offer: &Offer, ahead: bool, tree: &Path, place
     Ok((items, placed.into_inner().unwrap()))
 }
 
-/// Answers one connection from a paired PC.
-pub fn handle(conn: &mut Conn, config: &Config, peer: &Peer) -> Result<()> {
+/// Answers one connection from a paired PC. False if it only checked that this PC is online.
+pub fn handle(conn: &mut Conn, config: &Config, peer: &Peer) -> Result<bool> {
     conn.set_timeout(Some(Duration::from_secs(120)))?;
-    let mut request = conn.recv()?;
+    let mut request = match conn.recv() {
+        Err(e) if e.kind == Kind::Interrupted => return Ok(false),
+        r => r?,
+    };
     // The other PC greets first and sends its offer once it has listed its files.
     if let Request::Hello = request {
         conn.send(&Reply::Welcome)?;
@@ -548,7 +557,7 @@ pub fn handle(conn: &mut Conn, config: &Config, peer: &Peer) -> Result<()> {
         conn.set_timeout(None)?;
         request = match conn.recv() {
             Ok(r) => r,
-            Err(_) => return Ok(()),
+            Err(_) => return Ok(false),
         };
     }
     conn.set_timeout(None)?;
@@ -558,7 +567,7 @@ pub fn handle(conn: &mut Conn, config: &Config, peer: &Peer) -> Result<()> {
         let _ = conn.send(&Reply::Failed(e.clone()));
         conn.linger();
     }
-    result
+    result.map(|_| true)
 }
 
 fn receive(conn: &mut Conn, config: &Config, peer: &Peer, req: Offer) -> Result<()> {

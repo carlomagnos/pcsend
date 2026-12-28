@@ -32,14 +32,14 @@ pub fn their_reason(conn: &mut Conn, ours: Error, there: impl Fn(Error) -> Error
 }
 
 /// Sends the contents that are needed. Paths in `by_hash` are full paths on this PC.
-/// `progress` gets the bytes done and in total.
+/// `progress` gets the bytes done and in total, and can stop it with an error.
 pub fn send_files(
     conn: &mut Conn,
     by_hash: &HashMap<Hash, &FileEntry>,
     need: &[Hash],
     partial: &[(Hash, u64)],
     sketches: &[(Hash, Sketch)],
-    progress: &mut dyn FnMut(u64, u64),
+    progress: &mut dyn FnMut(u64, u64) -> Result<()>,
 ) -> Result<()> {
     let files: Vec<&FileEntry> = need
         .iter()
@@ -88,7 +88,7 @@ pub fn send_files(
             conn.queue(&message)?;
             conn.data(&data)?;
             done += size;
-            progress(done, total);
+            progress(done, total)?;
             stopped(conn)
         },
     )?;
@@ -139,7 +139,7 @@ pub fn send_files(
             },
             |(size, packed, data)| {
                 done += size;
-                progress(done, total);
+                progress(done, total)?;
                 if packed { conn.packed(&data) } else { conn.data(&data) }?;
                 stopped(conn)
             },

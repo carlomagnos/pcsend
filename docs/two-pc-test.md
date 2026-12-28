@@ -56,6 +56,11 @@ agentsend send <photo> <B>
 - [ ] The second command says B already has it.
 - [ ] After `agentsend menu`, right-clicking a file and choosing **Send to** shows B, and the file arrives. `agentsend menu --remove` takes it out again.
 
+In the app, on A:
+
+- [ ] `agentsend` shows B as online. Sending a file dropped on the window works, and the progress looks right.
+- [ ] `agentsend` open on B shows the file when it arrives.
+
 ## 5. Speed
 
 On A, make a 1 GB file that does not compress:

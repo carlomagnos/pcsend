@@ -298,6 +298,18 @@ pub fn local_addresses() -> Vec<Ipv4Addr> {
     list
 }
 
+/// The addresses to show a person: the one this PC uses for its network, and Tailscale's.
+pub fn main_addresses() -> Vec<Ipv4Addr> {
+    let all = local_addresses();
+    // Only asks Windows which way it would go. Nothing is sent.
+    let route = std::net::UdpSocket::bind("0.0.0.0:0").and_then(|s| s.connect("192.0.2.1:9").and_then(|_| s.local_addr()));
+    let main = route.ok().map(|a| a.ip());
+    if !all.iter().any(|ip| Some(IpAddr::V4(*ip)) == main) {
+        return all;
+    }
+    all.into_iter().filter(|ip| Some(IpAddr::V4(*ip)) == main || is_tailscale(*ip)).collect()
+}
+
 pub fn no_discovery() -> bool {
     std::env::var_os("AGENTSEND_NO_DISCOVERY").is_some()
 }

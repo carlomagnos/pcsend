@@ -5,6 +5,7 @@
 use crate::config::Config;
 use crate::error::{Error, Kind, Result, err};
 use crate::service::quiet;
+use std::path::PathBuf;
 
 /// Only shortcuts that end like this are ever changed or removed.
 const END: &str = " (agentsend).lnk";
@@ -48,6 +49,14 @@ fn show(names: &[String]) -> Result<String> {
         return err(Kind::Setup, format!("cannot change the Send to menu: {why}"));
     }
     Ok(String::from_utf8_lossy(&out.stdout).trim().into())
+}
+
+/// True if the menu shows any paired PC.
+pub fn is_on() -> bool {
+    let folder = std::env::var_os("AGENTSEND_SENDTO").map(PathBuf::from);
+    let folder = folder.or_else(|| Some(PathBuf::from(std::env::var_os("APPDATA")?).join(r"Microsoft\Windows\SendTo")));
+    let files = folder.and_then(|f| std::fs::read_dir(f).ok());
+    files.into_iter().flatten().flatten().any(|e| e.file_name().to_string_lossy().ends_with(END))
 }
 
 pub fn add(config: &Config) -> Result<(Vec<String>, String)> {
