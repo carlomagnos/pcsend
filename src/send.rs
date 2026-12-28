@@ -577,18 +577,16 @@ fn receive(conn: &mut Conn, config: &Config, peer: &Peer, req: Offer) -> Result<
     req.items.iter().try_for_each(|(name, _)| paths::check_name(name))?;
     let inbox = config.inbox()?;
     std::fs::create_dir_all(&inbox).context(format!("cannot create {}", inbox.display()))?;
-    let data = inbox.join(".pcsend");
-    // Transfers to one inbox take turns.
+    // Transfers take turns.
     let start = Instant::now();
     let _lock = loop {
-        match staging::lock(&data) {
+        match staging::lock(&config.home) {
             Err(e) if e.kind == Kind::Busy && start.elapsed() < Duration::from_secs(20) => std::thread::sleep(Duration::from_millis(100)),
             other => break other?,
         }
     };
-    hide(&data);
-
-    let mut staging = Staging::open(&data)?;
+    let tidy = staging::Tidy(&inbox);
+    let mut staging = Staging::open(&inbox)?;
     // Each item is put together in its own place, and most files go straight there.
     let places: Vec<String> = req.items.iter().map(|_| format!("item-{}", crate::config::random_hex(8))).collect();
     let names: HashSet<String> = req.items.iter().map(|(n, _)| paths::key(n)).collect();
@@ -679,12 +677,13 @@ fn receive(conn: &mut Conn, config: &Config, peer: &Peer, req: Offer) -> Result<
             Found::Same(at) => (at.display().to_string(), true),
             Found::Parts(_) => {
                 let from = staging.tree().join(&places[i]);
-                (put(&inbox, &from, item)?.display().to_string(), false)
+                (put(config, &inbox, &from, item)?.display().to_string(), false)
             }
         };
         saved.push(Saved { name: item.name.clone(), path, already });
     }
     staging.clear();
+    drop(tidy);
     crate::service::log(config, &format!("{} sent {} item(s)", peer.name, saved.len()));
     conn.send(&Reply::Saved(saved))
 }
@@ -712,16 +711,16 @@ fn copy_checked(from: &Path, to: &Path, f: &FileEntry) -> Result<()> {
 }
 
 /// Moves a finished item into the inbox at once, under the first free name.
-fn put(inbox: &Path, ready: &Path, item: &Item) -> Result<PathBuf> {
+fn put(config: &Config, inbox: &Path, ready: &Path, item: &Item) -> Result<PathBuf> {
     if item.folder {
         std::fs::create_dir_all(ready).context(FAILED)?;
         item.empty.iter().try_for_each(|d| std::fs::create_dir_all(ready.join(d))).context(FAILED)?;
     }
-    place(inbox, ready, &item.name, item.folder)
+    place(config, inbox, ready, &item.name, item.folder)
 }
 
 /// Moves a file or folder into the inbox under the first free name.
-pub fn place(inbox: &Path, ready: &Path, name: &str, folder: bool) -> Result<PathBuf> {
+pub fn place(config: &Config, inbox: &Path, ready: &Path, name: &str, folder: bool) -> Result<PathBuf> {
     for n in 1.. {
         let to = inbox.join(numbered(name, folder, n));
         if std::fs::symlink_metadata(&to).is_ok() {
@@ -729,7 +728,7 @@ pub fn place(inbox: &Path, ready: &Path, name: &str, folder: bool) -> Result<Pat
         }
         match move_new(ready, &to) {
             Ok(()) => {
-                remember(inbox, &to);
+                remember(config, &to);
                 return Ok(to);
             }
             // Something took the name just now.
@@ -740,35 +739,29 @@ pub fn place(inbox: &Path, ready: &Path, name: &str, folder: bool) -> Result<Pat
     unreachable!("every number is tried")
 }
 
-/// Notes what arrived, because the folder can have other files too. Only the app's list uses it.
-fn remember(inbox: &Path, item: &Path) {
+/// Notes what arrived, because the inbox can have other files too. Only the app's list uses it.
+fn remember(config: &Config, item: &Path) {
     use std::io::Write;
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis();
-    let Some(name) = item.file_name().and_then(|n| n.to_str()) else { return };
-    let list = std::fs::File::options().create(true).append(true).open(inbox.join(".pcsend").join("arrived"));
-    let _ = list.and_then(|mut f| f.write_all(format!("{now} {name}\n").as_bytes()));
+    let Some(item) = item.to_str() else { return };
+    let list = std::fs::File::options().create(true).append(true).open(config.home.join("arrived"));
+    let _ = list.and_then(|mut f| f.write_all(format!("{now} {item}\n").as_bytes()));
 }
 
-/// The newest things that arrived and are still there, with the time they did.
-pub fn arrived(inbox: &Path) -> Vec<(String, SystemTime, std::fs::Metadata)> {
-    let list = std::fs::read(inbox.join(".pcsend").join("arrived")).unwrap_or_default();
+/// The newest things that arrived in this inbox and are still there, with the time they did.
+pub fn arrived(config: &Config, inbox: &Path) -> Vec<(String, SystemTime, std::fs::Metadata)> {
+    let list = std::fs::read(config.home.join("arrived")).unwrap_or_default();
     let list = String::from_utf8_lossy(&list);
     let mut seen = HashSet::new();
     let one = |line: &str| {
-        let (time, name) = line.split_once(' ')?;
+        let (time, item) = line.split_once(' ')?;
+        let item = Path::new(item);
+        let name = item.file_name().filter(|_| item.parent() == Some(inbox))?.to_str()?;
         let when = UNIX_EPOCH + Duration::from_millis(time.parse().ok()?);
         let there = paths::check_name(name).is_ok() && seen.insert(name.to_string());
-        Some((name.to_string(), when, there.then(|| std::fs::symlink_metadata(inbox.join(name)).ok())??))
+        Some((name.to_string(), when, there.then(|| std::fs::symlink_metadata(item).ok())??))
     };
     list.lines().rev().take(200).filter_map(one).collect()
-}
-
-pub fn hide(path: &Path) {
-    use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_HIDDEN, SetFileAttributesW};
-    let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
-    // SAFETY: the path is null-terminated and outlives the call.
-    unsafe { SetFileAttributesW(wide.as_ptr(), FILE_ATTRIBUTE_HIDDEN) };
 }
 
 #[cfg(test)]

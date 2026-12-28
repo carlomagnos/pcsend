@@ -7,7 +7,7 @@ use crate::config::{Config, random_hex};
 use crate::error::{Context, Error, Kind, Result, err};
 use crate::look::Meter;
 use crate::pair::Code;
-use crate::{files, net, paths, send, transfer};
+use crate::{files, net, paths, send, staging, transfer};
 use pcsend_phone::{HEAD, Pending, SESSION, Session, answer};
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
@@ -45,6 +45,14 @@ struct Upload {
     modified: u64,
     pieces: HashSet<u64>,
     meter: Meter,
+}
+
+/// The finished file has moved away by then, so this only removes what a phone gave up.
+impl Drop for Upload {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+        staging::tidy(&self.inbox, "phone");
+    }
 }
 
 /// A file for the phone, which asks for its pieces.
@@ -144,7 +152,9 @@ impl Phones {
             connected: Box::new(connected),
         });
         // Only one program can have the port, so nobody is using what is left here.
-        let _ = std::fs::remove_dir_all(server.folder()?);
+        let inbox = config.inbox()?;
+        let _ = std::fs::remove_dir_all(inbox.join(".pcsend").join("phone"));
+        staging::tidy(&inbox, "phone");
         let phones = Phones { server: server.clone(), link: format!("{ip}:{port}") };
         std::thread::spawn(move || {
             let open = Arc::new(AtomicUsize::new(0));
@@ -225,11 +235,16 @@ impl Phones {
     }
 }
 
-impl Server {
-    fn folder(&self) -> Result<PathBuf> {
-        Ok(self.config.inbox()?.join(".pcsend").join("phone"))
+/// Closing pcsend disconnects every phone, and removes what did not arrive completely.
+impl Drop for Phones {
+    fn drop(&mut self) {
+        if let Ok(mut s) = self.server.state.lock() {
+            s.phones.clear();
+        }
     }
+}
 
+impl Server {
     fn pair(&self, hello: &[u8]) -> Reply {
         // Another PC's attempt can hold the code for seconds, so never wait for it with the state locked.
         let code = self.state.lock().unwrap().code.clone();
@@ -322,13 +337,11 @@ impl Server {
             1 => {
                 let (modified, name) = data.split_first_chunk().ok_or_else(bad)?;
                 // The page sends one at a time, so others were given up.
-                phone.uploads.drain().for_each(|(_, u)| drop(std::fs::remove_file(u.path)));
+                phone.uploads.clear();
                 let inbox = self.config.inbox().map_err(failed)?;
-                let folder = inbox.join(".pcsend").join("phone");
-                let create = std::fs::create_dir_all(&folder).context("cannot create the inbox");
-                create.map_err(failed)?;
-                send::hide(folder.parent().expect("has a parent"));
+                let folder = staging::create(&inbox, "phone").map_err(failed)?;
                 if transfer::free_space(&folder).is_some_and(|free| free < value.saturating_add(64 << 20)) {
+                    staging::tidy(&inbox, "phone");
                     return Err(no(507, "The PC does not have enough space for this"));
                 }
                 let path = folder.join(random_hex(16));
@@ -368,7 +381,7 @@ impl Server {
                     return Err(bad());
                 }
                 files::set_time(&u.path, ((u.modified / 1000) as i64, (u.modified % 1000) as u32 * 1_000_000));
-                send::place(&u.inbox, &u.path, &u.name, false).map_err(failed)?;
+                send::place(&self.config, &u.inbox, &u.path, &u.name, false).map_err(failed)?;
                 phone.uploads.remove(&number);
                 phone.finished.insert(number);
                 Ok(vec![])
@@ -610,9 +623,10 @@ mod tests {
         assert_eq!(phones.list()[0].arrived, 3);
         // Only what arrived is listed, the newest first.
         std::fs::write(inbox.join("mine.txt"), "").unwrap();
-        let names: Vec<String> = send::arrived(&inbox).into_iter().map(|a| a.0).collect();
+        let names: Vec<String> = send::arrived(&phones.server.config, &inbox).into_iter().map(|a| a.0).collect();
         assert_eq!(names, [".._.._a_b_.txt", "IMG_1 (2).mov", "IMG_1.mov"]);
         assert!(!inbox.join("IMG_1 (3).mov").exists());
+        assert!(!inbox.join(".pcsend").exists(), "nothing is unfinished");
     }
 
     #[test]
@@ -659,7 +673,7 @@ mod tests {
 
     #[test]
     fn strange_requests_change_nothing() {
-        let (_dir, _phones, port, inbox, code) = start();
+        let (_dir, phones, port, inbox, code) = start();
         let (mut b, _) = Browser::pair(port, &code.digits);
         let begin = |b: &mut Browser, size: u64| b.say(1, 1, size, &[&[0; 8][..], b"x.txt"].concat());
         assert_eq!(begin(&mut b, u64::MAX), 507);
@@ -670,6 +684,7 @@ mod tests {
         assert_eq!(b.say(2, 9, 0, b"abcde"), 400, "unknown file");
         assert_eq!(b.say(3, 1, 0, b""), 400, "not complete");
         assert_eq!(b.say(7, 1, 0, b""), 400);
+        assert!(inbox.join(".pcsend").exists());
         // Replayed and changed messages.
         let r = b.request(&[0]);
         assert_eq!(post(port, "/message", "", &r).0, 200);
@@ -679,6 +694,9 @@ mod tests {
         // Another website.
         assert_eq!(post(port, "/pair", "Origin: http://example.com\r\n", b"x").0, 403);
         assert!(!inbox.join("x.txt").exists());
+        // A phone that leaves takes its unfinished file along.
+        phones.disconnect("iPhone");
+        assert!(!inbox.join(".pcsend").exists());
     }
 
     #[test]

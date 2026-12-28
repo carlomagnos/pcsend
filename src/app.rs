@@ -5,7 +5,7 @@
 
 use crate::config;
 use crate::config::{Config, Peer};
-use crate::error::{Context, Error, Kind, Result, err};
+use crate::error::{Error, Kind, Result, err};
 use crate::look::{self, Meter};
 use crate::picker::{Pick, Picker, Want};
 use crate::send::Outcome;
@@ -142,9 +142,9 @@ pub struct App {
     pub quit: bool,
 }
 
-fn arrivals(inbox: &Path) -> Vec<Arrival> {
+fn arrivals(config: &Config, inbox: &Path) -> Vec<Arrival> {
     let one = |(name, when, m): (String, SystemTime, std::fs::Metadata)| Arrival { name, folder: m.is_dir(), size: m.len(), when };
-    send::arrived(inbox).into_iter().map(one).collect()
+    send::arrived(config, inbox).into_iter().map(one).collect()
 }
 
 fn look_around(config: &Config) -> Result<Local> {
@@ -152,8 +152,8 @@ fn look_around(config: &Config) -> Result<Local> {
     Ok(Local {
         peers: config.peers()?,
         receiving: service::running(config)?.is_some(),
-        arriving: staging::arriving(&inbox.join(".pcsend")),
-        arrivals: arrivals(&inbox),
+        arriving: staging::arriving(&config.home),
+        arrivals: arrivals(config, &inbox),
         inbox,
     })
 }
@@ -485,8 +485,8 @@ impl App {
     fn save_to(&mut self, folder: PathBuf) {
         let result = service::check_folder(&folder).and_then(|full| {
             // Finds out now if Windows allows it.
-            std::fs::create_dir_all(full.join(".pcsend")).context(format!("cannot save in {}", full.display()))?;
-            send::hide(&full.join(".pcsend"));
+            staging::create(&full, "try")?;
+            staging::tidy(&full, "try");
             let mut settings = self.config.settings()?;
             settings.inbox = (config::downloads().ok().as_ref() != Some(&full)).then(|| full.clone());
             self.config.save_settings(&settings)?;
@@ -494,7 +494,7 @@ impl App {
         });
         match result {
             Ok(full) => {
-                self.arrivals = Some(arrivals(&full));
+                self.arrivals = Some(arrivals(&self.config, &full));
                 self.say(Tone::Good, format!("Files are saved to {} from now on", full.display()));
                 self.inbox = full;
                 self.screen = Screen::Settings { row: 0, busy: None };

@@ -170,7 +170,7 @@ fn stopping_in_the_last_step_keeps_what_arrived() {
     let v = a.send(&["dir", "laptop"]).ok();
     assert!(v["bytes_sent"].as_u64().unwrap() < 5000, "{v}");
     assert!(std::fs::read(b.inbox().join("dir/large.bin")).unwrap() == content);
-    assert!(!b.inbox().join(".pcsend/staging").exists());
+    assert!(!b.inbox().join(".pcsend").exists(), "nothing is unfinished");
 }
 
 #[test]

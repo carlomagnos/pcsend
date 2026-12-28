@@ -10,7 +10,7 @@ Not included: syncing folders, Git history, macOS and Linux. An earlier version 
 
 TCP with TLS 1.3 was chosen over QUIC because it uses less CPU on a fast LAN.
 
-`<inbox>\.pcsend\arrived` lists what arrived, because the inbox is normally Downloads, which has other files too.
+`%USERPROFILE%\.pcsend\arrived` lists what arrived, because the inbox is normally Downloads, which has other files too.
 
 ## Phones
 
@@ -32,7 +32,7 @@ Each file or folder that is named is one item:
 1. The sender connects and lists its files at the same time. Git folders and links are left out, and so are secrets inside folders.
 2. If nothing there has that name yet, small files are sent while the rest is still being read. Otherwise the sender hashes everything first, to send only what is missing.
 3. If the inbox has an identical item, under any number, nothing is sent. Files with the right content in an older version are copied instead of sent. For a changed file over 1 MB, the receiver describes the pieces of its old version, and only the changed pieces travel.
-4. Everything arrives in `<inbox>\.pcsend\staging` and is verified there with BLAKE3. The finished item is then moved into the inbox at once, so nothing half-finished is ever visible.
+4. Everything arrives in `<inbox>\.pcsend\staging` and is verified there with BLAKE3. The finished item is then moved into the inbox at once, so nothing half-finished is ever visible. The hidden `<inbox>\.pcsend` is removed when nothing unfinished is left in it.
 5. A taken name gets the next free number. The move fails if the name exists, so nothing can be replaced.
 
 Small files travel in batches. Data is compressed when that helps. Both versions of a changed file are cut where their content says so, so an insertion only changes the pieces around it.

@@ -9,12 +9,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
 
-/// Held while something arrives in an inbox.
+/// Held while something arrives from a PC. The file is in pcsend's own folder, so the hidden
+/// folder in the inbox can be removed without two programs disagreeing about who has it.
 pub struct Lock(#[allow(dead_code)] File);
 
-pub fn lock(data: &Path) -> Result<Lock> {
-    std::fs::create_dir_all(data).context("cannot create the staging folder")?;
-    let file = File::options().create(true).truncate(false).write(true).open(data.join("lock")).context("cannot lock the inbox")?;
+pub fn lock(home: &Path) -> Result<Lock> {
+    let file =
+        File::options().create(true).truncate(false).write(true).open(home.join("arriving.lock")).context("cannot lock the inbox")?;
     match file.try_lock() {
         Ok(()) => Ok(Lock(file)),
         Err(std::fs::TryLockError::Error(e)) => Err(e).context("cannot lock the inbox"),
@@ -23,9 +24,44 @@ pub fn lock(data: &Path) -> Result<Lock> {
 }
 
 /// True while something arrives. Holds the lock for a moment only, and the receiver waits for that.
-pub fn arriving(data: &Path) -> bool {
-    let file = File::options().write(true).open(data.join("lock"));
+pub fn arriving(home: &Path) -> bool {
+    let file = File::options().write(true).open(home.join("arriving.lock"));
     file.is_ok_and(|f| matches!(f.try_lock(), Err(std::fs::TryLockError::WouldBlock)))
+}
+
+/// Creates a folder inside the hidden one of an inbox.
+pub fn create(inbox: &Path, name: &str) -> Result<PathBuf> {
+    let hidden = inbox.join(".pcsend");
+    let dir = hidden.join(name);
+    let mut tries = 0;
+    // A phone's transfer can end and remove the hidden folder just now.
+    while let Err(e) = std::fs::create_dir_all(&dir) {
+        tries += 1;
+        if tries == 5 {
+            return Err(e).context(format!("cannot save in {}", inbox.display()));
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    hide(&hidden);
+    Ok(dir)
+}
+
+/// Removes that folder and the hidden one, but only if nothing unfinished is in them.
+pub fn tidy(inbox: &Path, name: &str) {
+    let hidden = inbox.join(".pcsend");
+    // `remove_dir` refuses a folder that has something in it.
+    if std::fs::remove_dir(hidden.join(name)).is_ok() || !hidden.join(name).exists() {
+        let _ = std::fs::remove_dir(hidden);
+    }
+}
+
+/// Tidies when a transfer ends, however it ends.
+pub struct Tidy<'a>(pub &'a Path);
+
+impl Drop for Tidy<'_> {
+    fn drop(&mut self) {
+        tidy(self.0, "staging");
+    }
 }
 
 /// Folder with verified incoming content.
@@ -39,9 +75,8 @@ pub struct Staging {
 }
 
 impl Staging {
-    pub fn open(data: &Path) -> Result<Staging> {
-        let dir = data.join("staging");
-        std::fs::create_dir_all(&dir).context("cannot create staging folder")?;
+    pub fn open(inbox: &Path) -> Result<Staging> {
+        let dir = create(inbox, "staging")?;
         let mut staging = Staging { dir, layout: None, stored: Mutex::default() };
         staging.stored = Mutex::new(staging.check());
         Ok(staging)
@@ -182,9 +217,31 @@ pub fn move_new(from: &Path, to: &Path) -> std::io::Result<()> {
     }
 }
 
+fn hide(path: &Path) {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_HIDDEN, SetFileAttributesW};
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    // SAFETY: the path is null-terminated and outlives the call.
+    unsafe { SetFileAttributesW(wide.as_ptr(), FILE_ATTRIBUTE_HIDDEN) };
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_empty_folders_are_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let hidden = dir.path().join(".pcsend");
+        let (staging, phone) = (create(dir.path(), "staging").unwrap(), create(dir.path(), "phone").unwrap());
+        std::fs::write(staging.join("half"), "x").unwrap();
+        tidy(dir.path(), "staging");
+        tidy(dir.path(), "phone");
+        assert!(staging.join("half").exists() && !phone.exists());
+        std::fs::remove_file(staging.join("half")).unwrap();
+        tidy(dir.path(), "staging");
+        assert!(!hidden.exists() && dir.path().exists());
+    }
 
     #[test]
     fn move_new_never_replaces() {
