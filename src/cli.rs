@@ -1,10 +1,11 @@
 //! Commands, output and exit codes.
 
-use crate::config::Config;
+use crate::config::{Config, Peer};
+use crate::door::{self, Answer, Call, Door};
 use crate::error::{Error, Kind, Result, err};
 use crate::look::{self, DONE, OFF, ON, Paint, Progress, paint, plural, size};
 use crate::phone::{self, Phones};
-use crate::{app, menu, net, pair, send, service};
+use crate::{app, menu, net, pair, send, service, staging};
 use clap::{Args, Parser, Subcommand};
 use serde_json::{Value, json};
 use std::io::{IsTerminal, Write};
@@ -47,7 +48,7 @@ enum Cmd {
     Devices,
     /// Add paired PCs to the Send to menu in Explorer
     Menu(MenuArgs),
-    /// Pair two PCs once: run without a code on one, then with its code on the other
+    /// Connect a phone or PC: run without a code on one, then with its code on the other
     Pair(PairArgs),
     /// Receive files in the background
     Receive(ReceiveArgs),
@@ -215,17 +216,23 @@ fn dot(p: Paint, symbol: &str) -> String {
     if look::colors() { format!("{} ", paint(p, symbol)) } else { String::new() }
 }
 
+fn strange() -> Error {
+    Error::new(Kind::Internal, "unexpected answer from the open pcsend")
+}
+
 fn list_devices(config: &Config) -> Result<Output> {
-    let id = config.identity()?;
-    let peers = config.peers()?;
-    let online: Vec<Option<&str>> = std::thread::scope(|s| {
-        let jobs: Vec<_> = peers.iter().map(|p| s.spawn(|| net::dial(config, &id, p, None).ok().map(|(_, via)| via))).collect();
-        jobs.into_iter().map(|j| j.join().unwrap_or(None)).collect()
-    });
+    let devices = match door::knock(config)? {
+        Some(pipe) => match door::ask(pipe, &Call::Devices, |_| {})? {
+            Answer::Devices(d) => d,
+            _ => return Err(strange()),
+        },
+        None => net::devices(config)?,
+    };
+    let (peers, online): (Vec<Peer>, Vec<Option<String>>) = devices.into_iter().unzip();
     let list: Vec<Value> =
         peers.iter().zip(&online).map(|(p, o)| json!({"name": p.name, "id": p.id, "online": o.is_some(), "via": o})).collect();
     let longest = peers.iter().map(|p| p.name.len()).max().unwrap_or(0);
-    let line = |(p, o): (&crate::config::Peer, &Option<&str>)| match o {
+    let line = |(p, o): (&Peer, &Option<String>)| match o {
         Some(via) => format!("{}{:longest$}  {}\n", dot(Paint::Good, ON), p.name, paint(Paint::Dim, format!("online ({via})"))),
         None => format!("{}{:longest$}  {}\n", dot(Paint::Dim, OFF), p.name, paint(Paint::Dim, "offline")),
     };
@@ -269,10 +276,25 @@ fn run_send(config: &Config, mut a: SendArgs, json: bool) -> Result<Output> {
         return err(Kind::Usage, "say what to send and where, for example: pcsend send photo.jpg laptop");
     }
     let mut progress = Progress::new(!json);
-    let result = send::send(config, &a.what, &device, a.address.as_deref(), a.include_secrets, &mut |done, total| {
-        progress.show(done, total);
-        Ok(())
-    });
+    let result = match door::knock(config)? {
+        Some(pipe) => {
+            // The app was started in another folder.
+            let full =
+                |p: &PathBuf| std::path::absolute(p).map_err(|e| Error::new(Kind::Usage, format!("cannot find {}: {e}", p.display())));
+            let files = a.what.iter().map(full).collect::<Result<_>>()?;
+            let call = Call::Send { files, to: device, address: a.address, secrets: a.include_secrets };
+            door::ask(pipe, &call, |m| {
+                if let Answer::Progress(done, total) = m {
+                    progress.show(done, total);
+                }
+            })
+            .and_then(|m| if let Answer::Sent(o) = m { Ok(o) } else { Err(strange()) })
+        }
+        None => send::send(config, &a.what, &device, a.address.as_deref(), a.include_secrets, &mut |done, total| {
+            progress.show(done, total);
+            Ok(())
+        }),
+    };
     progress.clear();
     let o = result?;
     let seconds = started.elapsed().as_secs_f64();
@@ -303,101 +325,201 @@ fn run_pair(config: &Config, a: PairArgs, json: bool) -> Result<Output> {
     if a.list {
         return list_devices(config);
     }
+    let peer = |m| if let Answer::Peer(p) = m { Ok(p) } else { Err(strange()) };
     if let Some(name) = a.remove {
-        let peer = config.find_peer(&name)?;
-        config.remove_peer(&peer.id)?;
-        return output(json!({"removed": peer.name}), format!("{} can no longer send to this PC", peer.name));
+        let gone = match door::knock(config)? {
+            Some(pipe) => door::ask(pipe, &Call::Remove(name), |_| {}).and_then(peer)?,
+            None => {
+                let found = config.find_peer(&name)?;
+                config.remove_peer(&found.id)?;
+                found
+            }
+        };
+        return output(json!({"removed": gone.name}), format!("{} can no longer send to this PC", gone.name));
     }
-    if let Some(name) = a.name {
+    if let Some(name) = &a.name {
         let mut s = config.settings()?;
-        s.name = Some(crate::paths::clean_pc_name(&name));
+        s.name = Some(crate::paths::clean_pc_name(name));
         config.save_settings(&s)?;
     }
-    let peer = match a.code {
-        Some(code) => pair::join(config, &code, a.address.as_deref(), a.with.as_deref())?,
-        None => match host(config, json)? {
-            Paired::Pc(peer) => peer,
-            Paired::Phone(name) => return output(json!({"disconnected": name}), format!("{name} is disconnected")),
-        },
+    let mut waiting = Waiting { json, live: !json && look::colors() && std::io::stderr().is_terminal(), shown: u64::MAX };
+    let paired = if let Some(pipe) = door::knock(config)? {
+        // The open app keeps the connection.
+        let call = match a.code {
+            Some(code) => Call::Join { code, address: a.address, with: a.with },
+            None => Call::Host,
+        };
+        let result = door::ask(pipe, &call, |m| match m {
+            Answer::Code(digits) => waiting.code(&digits, None, true),
+            Answer::Left(left) => waiting.left(left),
+            _ => {}
+        });
+        waiting.done();
+        result.and_then(peer)?
+    } else if !json && in_terminal() {
+        return session(config, a, waiting);
+    } else if let Some(code) = a.code {
+        pair::join(config, &code, a.address.as_deref(), a.with.as_deref())?
+    } else {
+        let code = pair::Code::new().into();
+        pair::host(config, &code, |left| {
+            // The first call comes when it is ready.
+            if waiting.shown == u64::MAX {
+                waiting.code(&code.digits, None, false);
+            }
+            waiting.left(left);
+            true
+        })?
     };
-    output(json!({"paired": peer.name, "id": peer.id}), format!("Paired with {}", paint(Paint::Good, &peer.name)))
+    output(json!({"paired": paired.name, "id": paired.id}), format!("Paired with {}", paint(Paint::Good, &paired.name)))
 }
 
-enum Paired {
-    Pc(crate::config::Peer),
-    /// It was connected until the person ended it.
-    Phone(String),
+/// Shows a code and the time left while nobody has used it.
+struct Waiting {
+    json: bool,
+    live: bool,
+    shown: u64,
 }
 
-/// Shows a code. In a terminal also a QR code for phones, and the time left.
-fn host(config: &Config, json: bool) -> Result<Paired> {
-    // A phone stays connected only while this runs, so scripts pair PCs only.
+impl Waiting {
+    fn code(&self, digits: &str, phones: Option<&Phones>, app_open: bool) {
+        let mut out = std::io::stdout();
+        let _ = if self.json {
+            writeln!(out, "{}", json!({"event": "code", "code": digits, "expires_seconds": 120}))
+        } else {
+            let command = paint(Paint::Accent, format!("pcsend pair {digits}"));
+            if let Some(p) = phones {
+                let link = paint(Paint::Accent, &p.link);
+                if look::colors() {
+                    // Black on white in every theme, so cameras can read it.
+                    let row = |l: String| format!("  \x1b[38;2;0;0;0;48;2;255;255;255m{l}\x1b[0m\n");
+                    let qr: String = phone::qr(&p.link, digits).into_iter().map(row).collect();
+                    let _ = writeln!(out, "\n{qr}\nOn a phone, scan this. Or open {link} and type the code.");
+                } else {
+                    let _ = writeln!(out, "On a phone, open {link} and type the code.");
+                }
+            } else if app_open {
+                let _ = writeln!(out, "To connect a phone, press p in the pcsend window that is open.");
+            }
+            let wait = if self.live { "" } else { "\nWaiting up to 2 minutes..." };
+            writeln!(out, "Code: {}\nOn the other PC, run: {command}{wait}", paint(Paint::Bold, digits))
+        };
+        let _ = out.flush();
+    }
+
+    fn left(&mut self, left: Duration) {
+        if left.as_secs() != self.shown {
+            self.shown = left.as_secs();
+            if self.live {
+                eprint!("\rWaiting  {}:{:02}\x1b[K", self.shown / 60, self.shown % 60);
+            }
+        }
+    }
+
+    fn done(&self) {
+        if self.live {
+            eprint!("\r\x1b[K");
+        }
+    }
+}
+
+/// Pairs in this window and stays connected until the person ends it.
+fn session(config: &Config, a: PairArgs, mut waiting: Waiting) -> Result<Output> {
+    let config = &config.temporary()?;
+    let door = Door::open(config)?;
+    let _receiver = service::Receiver::start(config)?;
+    pair::leave_with_the_window(config);
+    let gone = |name: &str| output(json!({"disconnected": name}), format!("{name} is disconnected"));
+    if let Some(code) = &a.code {
+        let peer = pair::join(config, code, a.address.as_deref(), a.with.as_deref())?;
+        stay_with_pc(config, &door, &peer)?;
+        return gone(&peer.name);
+    }
     let (tx, phone) = std::sync::mpsc::channel();
-    let phones = (!json && in_terminal()).then(|| Phones::start(config, move |name| drop(tx.send(name.to_string()))));
-    let busy = matches!(phones, Some(Err(_)));
-    let phones = phones.and_then(Result::ok);
-    let live = !json && look::colors() && std::io::stderr().is_terminal();
-    let mut shown = u64::MAX;
+    let phones = Phones::start(config, move |name| drop(tx.send(name.to_string()))).ok();
     let code = std::sync::Arc::new(pair::Code::new());
     if let Some(p) = &phones {
         p.set_code(Some(code.clone()));
     }
-    let mut connected = None;
-    let mut out = std::io::stdout();
-    let mut announced = false;
+    let (mut connected, mut announced) = (None, false);
     let result = pair::host(config, &code, |left| {
         // The first call comes when it is ready.
         if !std::mem::replace(&mut announced, true) {
-            let _ = if json {
-                writeln!(out, "{}", json!({"event": "code", "code": code.digits, "expires_seconds": 120}))
-            } else {
-                let command = paint(Paint::Accent, format!("pcsend pair {}", code.digits));
-                if let Some(p) = &phones {
-                    let link = paint(Paint::Accent, &p.link);
-                    if look::colors() {
-                        // Black on white in every theme, so cameras can read it.
-                        let row = |l: String| format!("  \x1b[38;2;0;0;0;48;2;255;255;255m{l}\x1b[0m\n");
-                        let qr: String = phone::qr(&p.link, &code.digits).into_iter().map(row).collect();
-                        let _ = writeln!(out, "\n{qr}\nOn a phone, scan this. Or open {link} and type the code.");
-                    } else {
-                        let _ = writeln!(out, "On a phone, open {link} and type the code.");
-                    }
-                } else if busy {
-                    let _ = writeln!(out, "Phones cannot connect here, because pcsend is open in another window. Press p there.");
-                }
-                let wait = if live { "" } else { "\nWaiting up to 2 minutes..." };
-                writeln!(out, "Code: {}\nOn the other PC, run: {command}{wait}", paint(Paint::Bold, &code.digits))
-            };
-            let _ = out.flush();
+            waiting.code(&code.digits, phones.as_ref(), false);
         }
-        if live && left.as_secs() != shown {
-            shown = left.as_secs();
-            eprint!("\rWaiting  {}:{:02}\x1b[K", shown / 60, shown % 60);
-        }
+        waiting.left(left);
         connected = connected.take().or_else(|| phone.try_recv().ok());
         connected.is_none()
     });
-    if live {
-        eprint!("\r\x1b[K");
-    }
-    let Some(phones) = phones else { return result.map(Paired::Pc) };
+    waiting.done();
     // The code is used up a moment before the phone is announced.
     let connected = connected.or_else(|| result.is_err().then(|| phone.recv_timeout(Duration::from_millis(200)).ok())?);
-    match connected {
-        Some(name) => stay(config, &phones, name, live),
-        None => result.map(Paired::Pc),
+    if let (Some(name), Some(phones)) = (connected, &phones) {
+        stay(config, phones, &name, waiting.live)?;
+        return gone(&name);
+    }
+    let peer = result?;
+    // Only one device in this window.
+    drop(phones);
+    stay_with_pc(config, &door, &peer)?;
+    gone(&peer.name)
+}
+
+fn failed(e: std::io::Error) -> Error {
+    Error::new(Kind::Internal, e.to_string())
+}
+
+/// Keys from before belong to nothing.
+fn forget_keys() -> Result<()> {
+    use ratatui::crossterm::event::{poll, read};
+    while poll(Duration::ZERO).map_err(failed)? {
+        read().map_err(failed)?;
+    }
+    Ok(())
+}
+
+/// True if the person pressed Enter during a short wait.
+fn pressed_enter() -> Result<bool> {
+    use ratatui::crossterm::event::{Event, KeyCode, KeyEventKind, poll, read};
+    Ok(poll(Duration::from_millis(300)).map_err(failed)?
+        && matches!(read().map_err(failed)?, Event::Key(k) if k.kind == KeyEventKind::Press && matches!(k.code, KeyCode::Enter | KeyCode::Esc)))
+}
+
+/// Receives from a PC, and lets commands in other windows send to it, until either side ends it.
+fn stay_with_pc(config: &Config, door: &Door, peer: &Peer) -> Result<()> {
+    forget_keys()?;
+    let inbox = config.inbox()?;
+    println!("{}{} is connected", dot(Paint::Good, ON), paint(Paint::Bold, &peer.name));
+    println!("Its files arrive in {}", inbox.display());
+    println!("To send, open another window and run: {}", paint(Paint::Accent, format!("pcsend send <file> {}", peer.name)));
+    println!("Keep this open. Press Enter to disconnect");
+    let mut known = send::arrived(config, &inbox);
+    let mut sure = false;
+    loop {
+        let enter = pressed_enter()?;
+        let now = send::arrived(config, &inbox);
+        for (name, ..) in now.iter().filter(|n| known.iter().all(|k| (&k.0, k.1) != (&n.0, n.1))) {
+            println!("{}{name} arrived", dot(Paint::Good, DONE));
+        }
+        known = now;
+        if !config.peers()?.iter().any(|p| p.id == peer.id) {
+            return Ok(());
+        }
+        let unfinished = staging::arriving(&config.home) || door.working();
+        sure &= unfinished;
+        if enter && unfinished && !std::mem::replace(&mut sure, true) {
+            println!("Something is not finished. Press Enter again to disconnect anyway");
+        } else if enter {
+            pair::leave(config);
+            return Ok(());
+        }
     }
 }
 
 /// Keeps a phone connected until the person presses Enter.
-fn stay(config: &Config, phones: &Phones, name: String, live: bool) -> Result<Paired> {
-    use ratatui::crossterm::event::{Event, KeyCode, KeyEventKind, poll, read};
-    let failed = |e: std::io::Error| Error::new(Kind::Internal, e.to_string());
-    // Keys from before belong to nothing.
-    while poll(Duration::ZERO).map_err(failed)? {
-        read().map_err(failed)?;
-    }
-    println!("{}{} is connected", dot(Paint::Good, ON), paint(Paint::Bold, &name));
+fn stay(config: &Config, phones: &Phones, name: &str, live: bool) -> Result<()> {
+    forget_keys()?;
+    println!("{}{} is connected", dot(Paint::Good, ON), paint(Paint::Bold, name));
     println!("Its files arrive in {}", config.inbox()?.display());
     println!("Keep this open. Press Enter to disconnect");
     let (mut arrived, mut line) = (0, String::new());
@@ -416,13 +538,11 @@ fn stay(config: &Config, phones: &Phones, name: String, live: bool) -> Result<Pa
             eprint!("{}", now.chars().take(70).collect::<String>());
         }
         (arrived, line) = (count, now);
-        if poll(Duration::from_millis(300)).map_err(failed)?
-            && matches!(read().map_err(failed)?, Event::Key(k) if k.kind == KeyEventKind::Press && matches!(k.code, KeyCode::Enter | KeyCode::Esc))
-        {
+        if pressed_enter()? {
             if live {
                 eprint!("\r\x1b[K");
             }
-            return Ok(Paired::Phone(name));
+            return Ok(());
         }
     }
 }

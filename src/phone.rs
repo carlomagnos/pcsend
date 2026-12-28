@@ -595,7 +595,7 @@ mod tests {
 
     fn start() -> (tempfile::TempDir, Phones, u16, PathBuf, Arc<Code>) {
         let dir = tempfile::tempdir().unwrap();
-        let config = Config { home: dir.path().into() };
+        let config = Config::at(dir.path().into());
         let inbox = dir.path().join("inbox");
         let settings = crate::config::Settings { inbox: Some(inbox.clone()), ..Default::default() };
         config.save_settings(&settings).unwrap();

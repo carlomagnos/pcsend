@@ -1,6 +1,6 @@
 # Plan: temporary PC pairings
 
-Status: waiting for approval. Nothing is built. This is step 6 of [phone-plan.md](phone-plan.md).
+Status: steps 1 and 2 are built (0.6.0). Step 3, the test on both PCs, is next. This is step 6 of [phone-plan.md](phone-plan.md).
 
 ## What changes for you
 

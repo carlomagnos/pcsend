@@ -7,6 +7,7 @@
 use crate::config::{Config, Identity, Peer, random_hex};
 use crate::error::{Error, Kind, Result, err};
 use crate::net::{self, Conn, PAIR_SERVICE};
+use crate::proto::Request;
 use crate::tls::{self, Trust};
 use serde::{Deserialize, Serialize};
 use spake2::{Ed25519Group, Identity as SpakeId, Password, Spake2};
@@ -38,7 +39,8 @@ enum Verdict {
 }
 
 fn port() -> u16 {
-    std::env::var("PCSEND_PAIR_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(47811)
+    // Tests stay away from a pcsend that is open.
+    std::env::var("PCSEND_PAIR_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(if cfg!(test) { 47891 } else { 47811 })
 }
 
 fn lifetime() -> Duration {
@@ -161,7 +163,7 @@ pub fn host(config: &Config, code: &Arc<Code>, mut wait: impl FnMut(Duration) ->
         {
             open += 1;
             let (tx, tls, id, code) = (tx.clone(), tls.clone(), id.clone(), code.clone());
-            let config = Config { home: config.home.clone() };
+            let config = config.clone();
             std::thread::spawn(move || {
                 let result = Conn::accept(sock, tls).and_then(|mut c| answer(&mut c, &config, &id, &code));
                 let _ = tx.send(result);
@@ -177,6 +179,58 @@ pub fn host(config: &Config, code: &Arc<Code>, mut wait: impl FnMut(Duration) ->
         }
     }
     err(Kind::Pairing, "nobody entered the code in time")
+}
+
+/// Tells a PC that this one forgets it.
+fn tell(config: &Config, peer: &Peer) -> Result<()> {
+    let tls = tls::client(&config.identity()?, Trust::Only(vec![peer.fingerprint.clone()]))?;
+    let addresses = peer.addresses.iter().filter_map(|a| a.parse().ok()).filter(|a: &SocketAddr| net::allowed(a.ip())).collect();
+    if let Some((_, mut conn)) = net::race(addresses, tls, Duration::from_millis(700), true).0.pop() {
+        conn.send(&Request::Bye)?;
+        conn.linger();
+    }
+    Ok(())
+}
+
+/// Forgets a PC, and tells it so without waiting for that.
+pub fn part(config: &Config, peer: &Peer) -> Result<()> {
+    config.remove_peer(&peer.id)?;
+    let (config, peer) = (config.clone(), peer.clone());
+    std::thread::spawn(move || tell(&config, &peer));
+    Ok(())
+}
+
+/// Forgets every PC, just before pcsend closes. Those that do not answer quickly show this PC as offline.
+pub fn leave(config: &Config) {
+    let peers = config.peers().unwrap_or_default();
+    let (tx, rx) = mpsc::channel();
+    for peer in peers {
+        let _ = config.remove_peer(&peer.id);
+        let (config, tx) = (config.clone(), tx.clone());
+        std::thread::spawn(move || {
+            let _ = tell(&config, &peer);
+            let _ = tx.send(());
+        });
+    }
+    drop(tx);
+    let end = Instant::now() + Duration::from_millis(1500);
+    while end.checked_duration_since(Instant::now()).is_some_and(|left| rx.recv_timeout(left).is_ok()) {}
+}
+
+/// Also says goodbye when the window is closed or Windows shuts down.
+pub fn leave_with_the_window(config: &Config) {
+    use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
+    static OPEN: std::sync::OnceLock<Config> = std::sync::OnceLock::new();
+    unsafe extern "system" fn closing(_: u32) -> i32 {
+        if let Some(c) = OPEN.get() {
+            leave(c);
+        }
+        // Windows then ends the program, as usual.
+        0
+    }
+    let _ = OPEN.set(config.clone());
+    // SAFETY: the function stays valid while the program runs. Windows calls it on its own thread.
+    unsafe { SetConsoleCtrlHandler(Some(closing), 1) };
 }
 
 /// Enters a code shown on the other PC.

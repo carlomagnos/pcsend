@@ -5,6 +5,7 @@ mod app;
 mod cli;
 mod config;
 mod delta;
+mod door;
 mod error;
 mod files;
 mod look;

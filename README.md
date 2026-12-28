@@ -34,9 +34,13 @@ cargo install --git https://github.com/carlomagnos/pcsend
 
 Run `pcsend` without a command on both PCs:
 
-1. Press `s`, choose **Firewall and start at login**, and approve it. Do this on each PC that receives.
+1. Press `s`, choose **Allow in the firewall**, and approve it. Do this on each PC.
 2. Press `p` on both. Type the code that one shows on the other.
 3. Choose a PC, then the files. Type to filter, press `Space` to select several, or drop files on the window.
+
+PCs stay connected until pcsend closes on either one. After that, pair again. Keys and connected devices are only in memory.
+
+While the app is open, commands in other windows, such as `pcsend send photo.jpg laptop`, use it. Only your Windows user can do that.
 
 The keys you can use are always at the bottom. `send photo.jpg`, without a PC, opens the app to choose one.
 
@@ -68,7 +72,9 @@ Code: 482913
 On the other PC, run: pcsend pair 482913
 ```
 
-It also shows a QR code and a link for phones. A phone stays connected until you press Enter there.
+It also shows a QR code and a link for phones. Keep the window open: the phone or PC stays connected until you press Enter there.
+
+With `--json`, or without a terminal, `pcsend pair` still saves the pairing for the background receiver. That older way will be removed.
 
 If the PCs do not find each other, add `--address` with the first PC's IP address.
 
@@ -102,7 +108,7 @@ pcsend pair --remove laptop      # stop trusting a PC
 
 ## Security
 
-- Each PC has its own key, stored with Windows DPAPI. Both sides must present a key saved during pairing, over TLS 1.3.
+- The app makes a new key each time it opens and keeps it in memory. The older background receiver has its own key, stored with Windows DPAPI. Both sides must present a key saved during pairing, over TLS 1.3.
 - The pairing code works once, for 2 minutes and 3 attempts. It is never sent, and SPAKE2 keeps it from being guessed offline. The QR code contains it, so only show that screen to people who may connect.
 - Only local network and Tailscale addresses can connect.
 - The phone page opens without HTTPS, because a browser would warn about a certificate your PC made itself. The page encrypts everything it sends with a key that both sides make from the code. Someone who can change traffic on your Wi-Fi could still replace the page itself, so use Tailscale on networks you do not trust.

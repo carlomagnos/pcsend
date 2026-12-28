@@ -24,7 +24,8 @@ Always add `--json`. The last line of output is one JSON object.
 ## Exit codes
 
 - **0:** done.
-- **3:** the other PC is offline. Ask the user to turn it on and check `pcsend receive --status` there.
+- **3:** the other PC is offline. Ask the user to open pcsend there.
+- **4:** not paired. Ask the user to open pcsend on both PCs, press `p`, and keep both open.
 - **7 or 8:** run the same command again. It continues where it stopped.
 - **12:** the other PC is receiving something else. Try once more, then report it.
 - **Anything else:** show the user `message`.

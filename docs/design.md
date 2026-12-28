@@ -64,6 +64,14 @@ It opens when pcsend is run without a command in a terminal, or when `send` gets
 - Order: saved LAN addresses, then mDNS discovery, then Tailscale.
 - Only private, link-local and Tailscale addresses are accepted.
 
+## Temporary pairings
+
+`Config::temporary` keeps the key, the paired PCs and the port in memory. Pairing, sending and receiving use the same code for these and for saved ones.
+
+- The app, or `pcsend pair` in a terminal, receives while it is open (`service::Receiver`). It tells the other PC its port while pairing.
+- When it closes it sends `Request::Bye`, and the other PC forgets it. After a crash, the old entry shows as offline and is replaced when that PC pairs again.
+- Commands find the app through a lock, `open.lock`, and a named pipe (`door.rs`). The pipe allows one Windows user and rejects other PCs. The app does the work, so keys never leave it.
+
 ## Module map
 
 | File | Responsibility |
@@ -82,4 +90,5 @@ It opens when pcsend is run without a command in a terminal, or when `send` gets
 | `delta.rs` | Finds the changed pieces of large files |
 | `files.rs`, `paths.rs` | Reading and hashing, safe paths, names that look like secrets |
 | `menu.rs` | The Send to menu in Explorer |
+| `door.rs` | Lets commands use the open app |
 | `service.rs` | Background receiver, firewall, start at login |

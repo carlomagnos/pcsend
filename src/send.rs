@@ -75,10 +75,11 @@ pub struct Saved {
     pub already: bool,
 }
 
+#[derive(Serialize, Deserialize)]
 pub struct Outcome {
     pub saved: Vec<Saved>,
     pub device: String,
-    pub via: &'static str,
+    pub via: String,
     pub files: usize,
     pub bytes: u64,
     pub bytes_sent: u64,
@@ -322,7 +323,7 @@ pub fn send(
         return Err(transfer::their_reason(&mut conn, e, there));
     }
     match conn.recv()? {
-        Reply::Saved(saved) => Ok(Outcome { saved, device: peer.name, via, files, bytes, bytes_sent: conn.sent, skipped }),
+        Reply::Saved(saved) => Ok(Outcome { saved, device: peer.name, via: via.into(), files, bytes, bytes_sent: conn.sent, skipped }),
         Reply::Failed(e) => Err(there(e)),
         _ => err(Kind::Rejected, "unexpected answer"),
     }
@@ -561,6 +562,13 @@ pub fn handle(conn: &mut Conn, config: &Config, peer: &Peer) -> Result<bool> {
         };
     }
     conn.set_timeout(None)?;
+    if let Request::Bye = request {
+        // Saved pairings stay until they are removed here.
+        if config.live.is_some() {
+            config.remove_peer(&peer.id)?;
+        }
+        return Ok(false);
+    }
     let Request::Send(offer) = request else { return err(Kind::Rejected, "unexpected message") };
     let result = receive(conn, config, peer, offer);
     if let Err(e) = &result {

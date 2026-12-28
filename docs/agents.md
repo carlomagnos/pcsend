@@ -18,6 +18,8 @@ Add `--json` to any command to get one JSON object on standard output:
 | `bytes_sent`, `seconds` | What actually travelled, and how long it took |
 | `via` | `lan` or `tailscale` |
 
+If the app is open, commands use it and the PCs connected there. Otherwise they use saved pairings, which will be removed.
+
 `devices --json` lists paired PCs, and whether each one is `online`.
 
 `pair --json` is the exception to one object. It prints the code as a first JSON line, then the result. It pairs PCs only, since a phone stays connected only while a person keeps the program open.

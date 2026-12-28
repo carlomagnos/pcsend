@@ -128,15 +128,6 @@ pub fn draw(f: &mut Frame, app: &App) {
     let room = usize::from(area.height) - 5;
     let (body, keys) = match &app.screen {
         Screen::Home => home(app, width, room),
-        Screen::Remove(p) => (
-            vec![
-                title(format!("Remove {}?", p.name)),
-                Line::default(),
-                Line::from("It can no longer send files here, and you can no longer send to it."),
-                Line::styled("To use it again, pair both PCs again.", DIM),
-            ],
-            keys(&[("y", "remove"), ("n", "keep")]),
-        ),
         Screen::Pick(p) => pick(app, p, width, room),
         Screen::Sending(s) => sending(app, s, width),
         Screen::Done(o, time) => done(o, *time, width, room),
@@ -186,7 +177,7 @@ fn home(app: &App, width: usize, room: usize) -> (Lines, Keys) {
             DIM,
         ));
     } else {
-        t.push(title(if app.phones.is_empty() { "Your PCs" } else { "Connected" }));
+        t.push(title("Connected"));
     }
     t.push(Line::default());
     // The receiving line and the inbox stay visible with many PCs.
@@ -237,13 +228,9 @@ fn home(app: &App, width: usize, room: usize) -> (Lines, Keys) {
         Line::default(),
         sides("Saves to".bold(), "", DIM, vec![dim(cut_start(&short(&app.inbox), width.saturating_sub(12)))], width),
     ]);
-    let state = match (app.receiving, app.arriving) {
-        (None, _) => Line::default(),
-        (_, true) => vec![ON.fg(ACCENT), " Something is arriving".into()].into(),
-        (Some(false), _) if !app.phones.is_empty() => {
-            vec![ON.fg(Color::Green), dim(" Phones can send. To receive from PCs too, press s")].into()
-        }
-        (Some(false), _) => vec![OFF.fg(Color::Yellow), " Not receiving from PCs. Press s to turn it on".into()].into(),
+    let state = match &app.deaf {
+        _ if app.arriving => vec![ON.fg(ACCENT), " Something is arriving".into()].into(),
+        Some(why) => vec![OFF.fg(Color::Yellow), cut(&format!(" Other PCs cannot send here: {why}"), width - 1).into()].into(),
         _ if app.setup.as_ref().is_some_and(|s| !s.warnings.is_empty()) => {
             vec![ON.fg(Color::Yellow), " Receiving, but something may block it. See settings".into()].into()
         }
@@ -263,7 +250,7 @@ fn home(app: &App, width: usize, room: usize) -> (Lines, Keys) {
     let last = if app.files.is_empty() { ("q", "quit") } else { ("Esc", "cancel") };
     let mut k = keys(&[("Enter", enter), ("o", "open folder"), ("s", "settings")]);
     if !pair {
-        k.extend(keys(&[("p", "pair"), ("x", if app.row < app.pcs.len() { "remove PC" } else { "disconnect" })]));
+        k.extend(keys(&[("p", "pair"), ("x", "disconnect")]));
     }
     k.push((last.0, last.1.into()));
     (t, k)
@@ -370,7 +357,7 @@ fn done(o: &Outcome, time: Duration, width: usize, room: usize) -> (Lines, Keys)
             "Nothing had to be sent".into()
         } else {
             let speed = if secs > 0.5 { format!(", {}/s", size((o.bytes as f64 / secs) as u64)) } else { String::new() };
-            format!("{}, {} in {secs:.1} s{speed}, {}", plural(o.files, "file"), size(o.bytes), look::network(o.via))
+            format!("{}, {} in {secs:.1} s{speed}, {}", plural(o.files, "file"), size(o.bytes), look::network(&o.via))
         },
         DIM,
     ));
@@ -551,8 +538,7 @@ fn settings(app: &App, row: usize, busy: Option<&'static str>, width: usize) -> 
     let setup = app.setup.as_ref();
     let rows = [
         ("Save files to", dim(cut_start(&short(&app.inbox), width.saturating_sub(18)))),
-        ("Receive from PCs", state(app.receiving, "on", "off")),
-        ("Firewall and start at login", state(setup.map(|s| s.login), "set up", "not set up")),
+        ("Allow in the firewall", state(setup.map(|s| s.login), "set up", "not set up")),
         ("Send to menu in Explorer", setup.map_or(dim("checking"), |s| if s.menu { "on".fg(Color::Green) } else { dim("off") })),
     ];
     for (i, (name, value)) in rows.into_iter().enumerate() {
@@ -563,9 +549,10 @@ fn settings(app: &App, row: usize, busy: Option<&'static str>, width: usize) -> 
         t.extend([moving(app, width.min(46)), Line::default(), Line::from(b)]);
     } else {
         let help = match row {
-            1 => "Lets your paired PCs send files here while this PC is on.",
-            2 => "Lets other PCs reach this one, and starts receiving when you log in. Windows asks for admin approval.",
-            3 => "Shows your paired PCs when you right-click a file and choose Send to.",
+            1 => {
+                "Lets phones and other PCs reach this one while pcsend is open. For now it also starts the old background receiver at login. Windows asks for admin approval."
+            }
+            2 => "Shows connected PCs when you right-click a file and choose Send to. It works while pcsend is open.",
             _ => "The folder for everything that arrives, from phones and PCs.",
         };
         t.extend(wrapped(help, width, DIM));
@@ -579,7 +566,7 @@ fn settings(app: &App, row: usize, busy: Option<&'static str>, width: usize) -> 
 
 /// Warnings name a command. Here the same thing is a row in the list.
 fn for_app(warning: &str) -> String {
-    let here = "Choose Firewall and start at login above";
+    let here = "Choose Allow in the firewall above";
     warning.replace("Run `pcsend receive --install` once", here).replace("Run `pcsend receive --install` again", here)
 }
 
@@ -594,7 +581,7 @@ mod tests {
     use std::time::{Instant, SystemTime};
 
     fn app(home: &Path) -> App {
-        let config = Config { home: home.into() };
+        let config = Config::at(home.into());
         for (id, name) in [("1", "laptop"), ("2", "living-room")] {
             let peer = Peer { id: id.into(), name: name.into(), fingerprint: String::new(), addresses: vec![] };
             config.add_peer(peer).unwrap();
@@ -604,7 +591,6 @@ mod tests {
         app.inbox = PathBuf::from(r"C:\Users\someone\Downloads\pcsend");
         app.message(Msg::Online("1".into(), Online::Yes("lan")));
         app.message(Msg::Online("2".into(), Online::No));
-        app.receiving = Some(true);
         let day = Duration::from_secs(86_400);
         let arrival = |name: &str, folder, size, back| Arrival { name: name.into(), folder, size, when: SystemTime::now() - back };
         app.arrivals = Some(vec![
@@ -638,7 +624,7 @@ mod tests {
         let outcome = |saved| Outcome {
             saved,
             device: "laptop".into(),
-            via: "lan",
+            via: "lan".into(),
             files: 14,
             bytes: 620_000_000,
             bytes_sent: 1,
@@ -663,10 +649,8 @@ mod tests {
                 problem: problem.map(Into::into),
             })
         };
-        let peer = Peer { id: "1".into(), name: "laptop".into(), fingerprint: String::new(), addresses: vec![] };
         vec![
             ("home", Screen::Home),
-            ("remove", Screen::Remove(peer)),
             ("pick", Screen::Pick(picker)),
             ("folder", Screen::Pick(Picker::new("", Want::Folder, Some(files.into())))),
             ("pick nothing", Screen::Pick(typed)),
@@ -711,12 +695,12 @@ mod tests {
             book += &format!("==== {name}\n{shown}");
             // The way out is always visible.
             let out = shown.lines().nth(22).unwrap();
-            assert!(["Esc", "q quit", "n keep"].iter().any(|k| out.contains(k)), "{name}:\n{shown}");
+            assert!(["Esc", "q quit"].iter().any(|k| out.contains(k)), "{name}:\n{shown}");
             for (w, h) in [(1, 1), (20, 5), (44, 14), (60, 16), (120, 30), (250, 70)] {
                 let shown = text(&app, w, h);
                 if w >= 44 {
                     let out = shown.lines().nth(usize::from(h) - 2).unwrap();
-                    assert!(["Esc", "q quit", "n keep"].iter().any(|k| out.contains(k)), "{name} at {w}x{h}:\n{shown}");
+                    assert!(["Esc", "q quit"].iter().any(|k| out.contains(k)), "{name} at {w}x{h}:\n{shown}");
                 }
                 if w == 44 {
                     book += &format!("---- {name}, small\n{shown}");
@@ -737,8 +721,8 @@ mod tests {
         for part in ["laptop", "online, local network", "offline", "Ready to receive", "holiday photos", "2 min ago", "1 day ago"] {
             assert!(shown.contains(part), "{part}:\n{shown}");
         }
-        a.receiving = Some(false);
-        assert!(text(&a, 80, 24).contains("Not receiving"));
+        a.deaf = Some("no port".into());
+        assert!(text(&a, 80, 24).contains("Other PCs cannot send here: no port"));
         a.files = vec!["report.pdf".into()];
         assert!(text(&a, 80, 24).contains("Send report.pdf to"));
         // Many PCs do not push the rest away, and the selected one stays visible.
@@ -748,7 +732,7 @@ mod tests {
         }
         a.row = 25;
         let shown = text(&a, 80, 24);
-        assert!(shown.contains("› ○ pc-33") && shown.contains("Not receiving"), "{shown}");
+        assert!(shown.contains("› ○ pc-33") && shown.contains("cannot send here"), "{shown}");
     }
 
     #[test]

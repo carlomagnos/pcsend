@@ -449,7 +449,8 @@ pub fn parse_address(text: &str, default_port: u16) -> Result<SocketAddr> {
 /// Finds a paired PC: saved LAN addresses, then discovery, then Tailscale.
 pub fn dial(config: &Config, id: &Identity, peer: &Peer, address: Option<&str>) -> Result<(Conn, &'static str)> {
     let tls = tls::client(id, Trust::Only(vec![peer.fingerprint.clone()]))?;
-    let port = config.port()?;
+    // The other PC said which port it uses.
+    let port = peer.addresses.iter().find_map(|a| Some(a.parse::<SocketAddr>().ok()?.port())).map_or_else(|| config.port(), Ok)?;
     let mut problem = None;
     let mut attempt = |addrs: Vec<SocketAddr>, ms: u64| {
         let (mut found, p) = race(addrs, tls.clone(), Duration::from_millis(ms), true);
@@ -474,12 +475,22 @@ pub fn dial(config: &Config, id: &Identity, peer: &Peer, address: Option<&str>) 
         }
         None => match problem {
             Some(p) => Err(p),
-            None => err(
-                Kind::DeviceOffline,
-                format!("{} did not answer. Is `pcsend receive` running there, and does its firewall allow it?", peer.name),
-            ),
+            None => {
+                err(Kind::DeviceOffline, format!("{} did not answer. Is pcsend open there, and does its firewall allow it?", peer.name))
+            }
         },
     }
+}
+
+/// Every paired PC, and how it is reached if it is online.
+pub fn devices(config: &Config) -> Result<Vec<(Peer, Option<String>)>> {
+    let id = config.identity()?;
+    let peers = config.peers()?;
+    let online: Vec<Option<String>> = std::thread::scope(|s| {
+        let jobs: Vec<_> = peers.iter().map(|p| s.spawn(|| dial(config, &id, p, None).ok().map(|(_, via)| via.to_string()))).collect();
+        jobs.into_iter().map(|j| j.join().unwrap_or(None)).collect()
+    });
+    Ok(peers.into_iter().zip(online).collect())
 }
 
 pub fn listen(port: u16) -> Result<std::net::TcpListener> {

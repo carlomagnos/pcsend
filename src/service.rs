@@ -1,17 +1,18 @@
 //! The background receiver, its firewall rule and start at login.
 
-use crate::config::{Config, write_atomic};
+use crate::config::{Config, Identity, write_atomic};
 use crate::error::{Context, Error, Kind, Result, err};
 use crate::net::{self, Conn, RECEIVE_SERVICE};
 use crate::tls::{self, Trust};
 use serde::{Deserialize, Serialize};
 use std::fs::File;
+use std::net::TcpListener;
 use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 const NO_WINDOW: u32 = 0x0800_0000;
@@ -70,6 +71,46 @@ pub fn serve(config: &Config) -> Result<()> {
     let stop = config.home.join("receive.stop");
     let _ = std::fs::remove_file(&stop);
     let listener = net::listen(port)?;
+    let _announcement = net::announce(RECEIVE_SERVICE, &id.fingerprint[..16], &config.name()?, port);
+    let exe = std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default();
+    let info = Running { pid: std::process::id(), port, exe };
+    write_atomic(&config.home.join("receive.json"), &serde_json::to_vec(&info).expect("serializes"))?;
+    log(config, &format!("receiving on port {port}"));
+    answer(config, id, listener, || stop.exists());
+    let _ = std::fs::remove_file(&stop);
+    log(config, "stopped");
+    Ok(())
+}
+
+/// Receives while pcsend is open.
+pub struct Receiver {
+    stop: Arc<AtomicBool>,
+    _announcement: net::Announcement,
+}
+
+impl Receiver {
+    pub fn start(config: &Config) -> Result<Receiver> {
+        // An older version in the background can have the usual port.
+        let listener = net::listen(config.port()?).or_else(|_| net::listen(0))?;
+        let port = listener.local_addr().context("cannot receive")?.port();
+        config.receives_on(port);
+        let id = config.identity()?;
+        let _announcement = net::announce(RECEIVE_SERVICE, &id.fingerprint[..16], &config.name()?, port);
+        let stop: Arc<AtomicBool> = Arc::default();
+        let (config, stopping) = (config.clone(), stop.clone());
+        std::thread::spawn(move || answer(&config, id, listener, || stopping.load(Ordering::SeqCst)));
+        Ok(Receiver { stop, _announcement })
+    }
+}
+
+impl Drop for Receiver {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+    }
+}
+
+/// Answers paired PCs until it should stop and nothing is arriving any more.
+fn answer(config: &Config, id: Identity, listener: TcpListener, stopping: impl Fn() -> bool) {
     let (tx, incoming) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         loop {
@@ -83,26 +124,18 @@ pub fn serve(config: &Config) -> Result<()> {
             }
         }
     });
-    let _announcement = net::announce(RECEIVE_SERVICE, &id.fingerprint[..16], &config.name()?, port);
-    let exe = std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default();
-    let info = Running { pid: std::process::id(), port, exe };
-    write_atomic(&config.home.join("receive.json"), &serde_json::to_vec(&info).expect("serializes"))?;
-    log(config, &format!("receiving on port {port}"));
-
     let id = Arc::new(id);
     let active = Arc::new(AtomicUsize::new(0));
     loop {
-        if stop.exists() && active.load(Ordering::SeqCst) == 0 {
-            let _ = std::fs::remove_file(&stop);
-            log(config, "stopped");
-            return Ok(());
+        if stopping() && active.load(Ordering::SeqCst) == 0 {
+            return;
         }
         let Ok((sock, addr)) = incoming.recv_timeout(Duration::from_millis(100)) else { continue };
-        if !net::allowed(addr.ip()) || active.load(Ordering::SeqCst) >= MAX_CONNECTIONS || stop.exists() {
+        if !net::allowed(addr.ip()) || active.load(Ordering::SeqCst) >= MAX_CONNECTIONS || stopping() {
             continue;
         }
         active.fetch_add(1, Ordering::SeqCst);
-        let (id, active, config) = (id.clone(), active.clone(), Config { home: config.home.clone() });
+        let (id, active, config) = (id.clone(), active.clone(), config.clone());
         std::thread::spawn(move || {
             struct Done(Arc<AtomicUsize>);
             impl Drop for Done {

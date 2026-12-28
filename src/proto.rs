@@ -7,13 +7,15 @@ use crate::send::{Offer, Saved, SendPlan};
 use serde::{Deserialize, Serialize};
 
 /// Goes up whenever messages change. Both PCs need the same one.
-pub const VERSION: u32 = 9;
+pub const VERSION: u32 = 10;
 
 #[derive(Debug, Serialize, Deserialize)]
 pub enum Request {
     /// Sent at once, so a refusal is noticed before files are listed.
     Hello,
     Send(Offer),
+    /// This PC closes pcsend or disconnects, so the other one can forget it.
+    Bye,
 }
 
 #[derive(Debug, Serialize, Deserialize)]

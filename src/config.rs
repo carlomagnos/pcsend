@@ -3,6 +3,8 @@
 use crate::error::{Context, Error, Kind, Result, err};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::{Arc, Mutex};
 
 pub const DEFAULT_PORT: u16 = 47810;
 
@@ -23,15 +25,39 @@ pub struct Peer {
     pub addresses: Vec<String>,
 }
 
+#[derive(Clone)]
 pub struct Identity {
     pub cert: Vec<u8>,
     pub key: Vec<u8>,
     pub fingerprint: String,
 }
 
+/// What is forgotten when pcsend closes.
+pub struct Live {
+    identity: Identity,
+    peers: Mutex<Vec<Peer>>,
+    /// Where this PC receives. Another program can have the usual port.
+    port: AtomicU16,
+}
+
 #[derive(Clone)]
 pub struct Config {
     pub home: PathBuf,
+    /// Without it, the key and the paired PCs are on disk, as in older versions.
+    pub live: Option<Arc<Live>>,
+}
+
+fn new_identity() -> Result<Identity> {
+    let fail = |e: rcgen::Error| Error::new(Kind::Internal, format!("cannot create key: {e}"));
+    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).map_err(fail)?;
+    let cert = rcgen::CertificateParams::new(vec!["pcsend".to_string()]).and_then(|p| p.self_signed(&key)).map_err(fail)?;
+    let cert = cert.der().to_vec();
+    Ok(Identity { fingerprint: fingerprint(&cert), cert, key: key.serialize_der() })
+}
+
+/// The IP addresses of a PC, without ports.
+fn ips(p: &Peer) -> Vec<&str> {
+    p.addresses.iter().filter_map(|a| a.rsplit_once(':')).map(|(ip, _)| ip).collect()
 }
 
 pub fn fingerprint(cert: &[u8]) -> String {
@@ -57,7 +83,23 @@ impl Config {
                 .join(".pcsend"),
         };
         std::fs::create_dir_all(&home).context(format!("cannot create {}", home.display()))?;
-        Ok(Config { home })
+        Ok(Config::at(home))
+    }
+
+    pub fn at(home: PathBuf) -> Config {
+        Config { home, live: None }
+    }
+
+    /// The same settings, with a new key and no paired PCs, only in memory.
+    pub fn temporary(&self) -> Result<Config> {
+        let live = Live { identity: new_identity()?, peers: Mutex::default(), port: AtomicU16::new(self.port()?) };
+        Ok(Config { home: self.home.clone(), live: Some(live.into()) })
+    }
+
+    pub fn receives_on(&self, port: u16) {
+        if let Some(l) = &self.live {
+            l.port.store(port, Ordering::SeqCst);
+        }
     }
 
     fn load<T: DeserializeOwned + Default>(&self, file: &str) -> Result<T> {
@@ -99,16 +141,25 @@ impl Config {
     }
 
     pub fn port(&self) -> Result<u16> {
+        if let Some(l) = &self.live {
+            return Ok(l.port.load(Ordering::SeqCst));
+        }
         Ok(self.settings()?.port.unwrap_or(DEFAULT_PORT))
     }
 
     pub fn peers(&self) -> Result<Vec<Peer>> {
+        if let Some(l) = &self.live {
+            return Ok(l.peers.lock().unwrap().clone());
+        }
         self.load("peers.json")
     }
 
     /// Changes the list as one step. Otherwise two programs could undo each
     /// other's change, and bring back a PC that was just removed.
     fn change_peers<T>(&self, change: impl FnOnce(&mut Vec<Peer>) -> T) -> Result<T> {
+        if let Some(l) = &self.live {
+            return Ok(change(&mut l.peers.lock().unwrap()));
+        }
         let lock = std::fs::File::options().create(true).truncate(false).write(true).open(self.home.join("peers.lock"));
         let lock = lock.context("cannot lock the list of PCs")?;
         lock.lock().context("cannot lock the list of PCs")?;
@@ -123,7 +174,9 @@ impl Config {
 
     pub fn add_peer(&self, mut peer: Peer) -> Result<Peer> {
         self.change_peers(|peers| {
-            peers.retain(|p| p.id != peer.id);
+            // A PC that closed without saying so comes back with another key.
+            let back = |p: &Peer| self.live.is_some() && p.name == peer.name && ips(p).iter().any(|ip| ips(&peer).contains(ip));
+            peers.retain(|p| p.id != peer.id && !back(p));
             let base = peer.name.clone();
             let mut n = 2;
             while peers.iter().any(|p| p.name == peer.name) {
@@ -168,13 +221,14 @@ impl Config {
 
     /// Loads this PC's key, creating it on first use.
     pub fn identity(&self) -> Result<Identity> {
+        if let Some(l) = &self.live {
+            return Ok(l.identity.clone());
+        }
         let (cert_path, key_path) = (self.home.join("cert.der"), self.home.join("key.dpapi"));
         if !key_path.exists() {
-            let fail = |e: rcgen::Error| Error::new(Kind::Internal, format!("cannot create key: {e}"));
-            let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).map_err(fail)?;
-            let cert = rcgen::CertificateParams::new(vec!["pcsend".to_string()]).and_then(|p| p.self_signed(&key)).map_err(fail)?;
-            write_atomic(&cert_path, cert.der())?;
-            write_atomic(&key_path, &dpapi(&key.serialize_der(), true)?)?;
+            let new = new_identity()?;
+            write_atomic(&cert_path, &new.cert)?;
+            write_atomic(&key_path, &dpapi(&new.key, true)?)?;
         }
         let cert = std::fs::read(&cert_path).context("cannot read this PC's certificate")?;
         let key = dpapi(&std::fs::read(&key_path).context("cannot read this PC's key")?, false)?;
@@ -238,7 +292,7 @@ mod tests {
     #[test]
     fn changes_to_the_list_of_pcs_are_not_lost() {
         let dir = tempfile::tempdir().unwrap();
-        let config = Config { home: dir.path().into() };
+        let config = Config::at(dir.path().into());
         let peer = |n: usize| Peer { id: format!("id{n}"), name: "pc".into(), fingerprint: String::new(), addresses: vec![] };
         config.add_peer(peer(99)).unwrap();
         std::thread::scope(|s| {
