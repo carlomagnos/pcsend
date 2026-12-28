@@ -57,6 +57,25 @@
   .plain .percent { display: none; }
   .again { position: absolute; inset: 0; width: 100%; padding: .55rem; background: var(--paper); box-shadow: inset 0 0 0 2px var(--bad); border-radius: .5rem; color: var(--bad); font-size: .8125rem; line-height: 1.25; text-align: left; overflow: hidden; }
   .again b { display: block; text-decoration: underline; text-underline-offset: .15em; }
+  h2 { margin: 1.75rem 0 0; font-weight: 700; font-size: 1.25rem; line-height: 1.25; overflow-wrap: anywhere; }
+  #where { margin-top: .25rem; color: var(--quiet); }
+  #got { list-style: none; margin-top: .75rem; }
+  .row { display: grid; grid-template-columns: 3.5rem minmax(0, 1fr) auto; align-items: center; gap: .85rem; padding: .375rem 0; }
+  .row .item { display: block; }
+  .row .item .name { display: none; }
+  .row .kind { font-size: .875rem; }
+  .row .percent { display: none; }
+  .what b { display: block; font-weight: 600; line-height: 1.3; max-height: 2.6em; overflow: hidden; overflow-wrap: anywhere; }
+  .what span { color: var(--quiet); font-size: .9375rem; font-variant-numeric: tabular-nums; }
+  .what span.bad { color: var(--bad); }
+  .save { min-height: 2.75rem; padding: 0 1.15rem; border-radius: 1.375rem; background: var(--deep); color: #fff; font-weight: 700; }
+  .save.used { background: none; color: inherit; box-shadow: inset 0 0 0 2px var(--well); }
+  .save:focus-visible, dialog button:focus-visible { outline: 3px solid var(--cyan); outline-offset: 3px; }
+  dialog { width: 100%; height: 100%; max-width: none; max-height: none; margin: 0; border: 0; background: var(--deep); color: var(--mist);
+    padding: calc(env(safe-area-inset-top) + 1.25rem) 1.25rem calc(env(safe-area-inset-bottom) + 1.25rem); }
+  dialog[open] { display: grid; grid-template-rows: auto minmax(0, 1fr) auto; gap: 1.25rem; text-align: center; }
+  dialog img { width: 100%; height: 100%; object-fit: contain; -webkit-touch-callout: default; }
+  dialog button { min-height: 2.75rem; padding: 0 1.25rem; font-weight: 700; color: var(--cyan); }
   .bar { position: fixed; inset: auto 0 0; padding: 1rem 1.25rem calc(env(safe-area-inset-bottom) + 1rem); background: linear-gradient(transparent, var(--paper) 1.25rem); }
   .bar input { position: absolute; width: 1px; height: 1px; opacity: 0; }
   .bar label { display: block; max-width: 41.5rem; margin: 0 auto; padding: 1.05rem; border-radius: 1.1rem; background: var(--deep); color: #fff; font-weight: 700; font-size: 1.125rem; text-align: center; cursor: pointer; }
@@ -64,7 +83,7 @@
   .empty .bar { inset: 0; display: flex; align-items: flex-end; pointer-events: none; background: none; }
   .empty .bar label { width: 100%; pointer-events: auto; }
   .drop .bar label, .bar input:focus-visible + label, .again:focus-visible { outline: 3px solid var(--cyan); outline-offset: 3px; }
-  @media (prefers-color-scheme: dark) { .bar label { background: var(--cyan); color: #04262d; } }
+  @media (prefers-color-scheme: dark) { .save:not(.used) { background: var(--cyan); color: #04262d; } .bar label { background: var(--cyan); color: #04262d; } }
   @media (prefers-reduced-motion: reduce) { * { animation: none !important; transition: none !important; } }
   @media (max-height: 30rem) { #pair { padding-top: 1.5rem; } .code { margin-top: 1.25rem; max-width: 16rem !important; } }
 </style>
@@ -80,14 +99,24 @@
   </section>
   <section id="send" class="empty" hidden>
     <h1 id="title" tabindex="-1">Send to {{name}}</h1>
-    <p id="note">Photos, videos and files go straight to the PC.</p>
+    <p id="note">What you choose goes straight to the PC. What you send from the PC appears here.</p>
     <p id="heard" class="heard" role="status"></p>
+    <section id="from" hidden>
+      <h2>From {{name}}</h2>
+      <p id="where"></p>
+      <ul id="got"></ul>
+    </section>
     <ul id="list"></ul>
     <div class="bar">
       <input id="files" type="file" multiple>
       <label for="files" id="choose">Choose photos or files</label>
     </div>
   </section>
+  <dialog id="photo" aria-label="Photo">
+    <p>Hold the picture, then choose Save to Photos</p>
+    <img id="large" alt="">
+    <div><button id="tofiles">Save to Files</button><button id="close">Close</button></div>
+  </dialog>
 </main>
 <script src="/page.js"></script>
 </html>

@@ -52,7 +52,7 @@ pcsend send <photo> <folder> <B>
 send <photo> <B>
 ```
 
-- [ ] Both are in `Downloads\pcsend` on B.
+- [ ] Both are in `Downloads` on B.
 - [ ] The second command says B already has it.
 - [ ] After `pcsend menu`, right-clicking a file and choosing **Send to** shows B, and the file arrives. `pcsend menu --remove` takes it out again.
 

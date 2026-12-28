@@ -1,10 +1,10 @@
 # pcsend
 
-Send files from your phone to your PC, and between your Windows PCs, over your local network or Tailscale. No cloud, no account, no size limit.
+Send files between your phone and your PC, and between your Windows PCs, over your local network or Tailscale. No cloud, no account, no size limit.
 
 ```console
 > send photo.jpg laptop
-photo.jpg -> C:\Users\you\Downloads\pcsend\photo.jpg
+photo.jpg -> C:\Users\you\Downloads\photo.jpg
 Sent 1 file (2.5 MB) to laptop over lan in 0.1 s.
 ```
 
@@ -42,11 +42,13 @@ The keys you can use are always at the bottom. `send photo.jpg`, without a PC, o
 
 Everything can also be done with commands, as shown below.
 
-## Send from a phone
+## Phones
 
 1. In the app, press `p`. It shows a code, a QR code and a link.
 2. On the phone, scan the QR code or open the link, and type the code.
-3. Choose photos, videos or files. They arrive in the PC's inbox.
+3. Choose photos, videos or files. They arrive in `Downloads` on the PC.
+
+To send **to** the phone, choose it in the app, then the files. They appear on the page, each with a **Save** button. Very large files may not fit in the memory of the phone's browser.
 
 The phone must be on the same network as the PC, or on your Tailscale. It stays connected until you close pcsend, and then needs a new code. Keep the page open while it sends. If the phone locks, the transfer continues when you unlock it.
 
@@ -80,7 +82,7 @@ pcsend devices                      # paired PCs, and which are online
 
 To send from Explorer instead, run `pcsend menu` once. Your paired PCs then appear when you right-click files and choose **Send to**. On Windows 11, that is under **Show more options**. `pcsend menu --remove` takes them out again.
 
-Files arrive in `Downloads\pcsend`. To use another folder, run `pcsend receive --inbox <folder>` on the PC that receives.
+Files arrive in `Downloads`. To use another folder, choose **Save files to** in the settings of the app, or run `pcsend receive --inbox <folder>`, on the PC that receives.
 
 If a name is taken, the new file becomes `photo (2).jpg`. A file that is already there is not sent again. Inside folders, files that look like secrets, such as `.env`, are left out unless you add `--include-secrets`. `.git` folders and links are always left out. pcsend lists everything it skipped.
 

@@ -3,7 +3,7 @@
 use crate::app::{App, Online, Pairing, Screen, Sending, Tone};
 use crate::error::{Error, Kind};
 use crate::look::{self, DONE, OFF, ON, ago, plural, size};
-use crate::picker::{Picker, is_path};
+use crate::picker::{HERE, Picker, Want, is_path};
 use crate::send::Outcome;
 use ratatui::Frame;
 use ratatui::layout::Rect;
@@ -191,7 +191,7 @@ fn home(app: &App, width: usize, room: usize) -> (Lines, Keys) {
     t.push(Line::default());
     // The receiving line and the inbox stay visible with many PCs.
     let most = (room.saturating_sub(9 + app.phones.len())).max(2);
-    let first = (app.row + 1).saturating_sub(most);
+    let first = (app.row.min(app.pcs.len()) + 1).saturating_sub(most);
     for (i, pc) in app.pcs.iter().enumerate().skip(first).take(most) {
         let (dot, state) = match pc.online {
             Online::Yes(via) => (ON.fg(Color::Green), dim(format!("online, {}", look::network(via)))),
@@ -207,33 +207,43 @@ fn home(app: &App, width: usize, room: usize) -> (Lines, Keys) {
         line.spans.insert(1, dot);
         t.push(line);
     }
-    for p in &app.phones {
+    for (i, p) in app.phones.iter().enumerate() {
+        let on = app.row == app.pcs.len() + i;
         let (dot, state) = match (&p.now, p.away) {
             (Some((name, percent, speed)), false) => {
                 let speed = speed.map(|s| format!("   {}/s", size(s))).unwrap_or_default();
                 (ON.fg(ACCENT), format!("{}   {percent:>3}%{speed}", cut(name, width / 3)).into())
             }
             (Some((_, percent, _)), true) => (OFF.fg(Color::Yellow), dim(format!("paused at {percent}%. Unlock it to continue"))),
-            (None, true) => (dim(OFF), dim("asleep")),
-            (None, false) if p.arrived == 0 => (ON.fg(Color::Green), dim("connected")),
-            (None, false) => (ON.fg(Color::Green), dim(format!("{} arrived", plural(p.arrived, "file")))),
+            (None, _) if p.waiting > 0 => {
+                (OFF.fg(Color::Yellow), format!("open the page there to get {}", plural(p.waiting, "file")).into())
+            }
+            (None, true) => (dim(OFF), dim("asleep, open the page there")),
+            (None, false) => {
+                let count = |n: usize, what: &str| (n > 0).then(|| format!("{} {what}", plural(n, "file")));
+                let both: Vec<String> = [count(p.arrived, "arrived"), count(p.sent, "sent")].into_iter().flatten().collect();
+                (ON.fg(Color::Green), dim(if both.is_empty() { "connected".into() } else { both.join(", ") }))
+            }
         };
-        let mut line = sides("    ".into(), &p.name, Style::new(), vec![state], width);
-        line.spans.splice(0..1, ["  ".into(), dot, " ".into()]);
+        let mut line = sides("    ".into(), &p.name, row_style(on), vec![state], width);
+        line.spans.splice(0..1, [marker(on), dot, " ".into()]);
         t.push(line);
     }
-    let pair = app.row >= app.pcs.len();
+    let pair = app.row >= app.last_row();
     let text = if app.pcs.is_empty() { "Pair a phone or PC" } else { "Pair another phone or PC" };
     t.push(vec![marker(pair), dim("+ "), Span::styled(text, row_style(pair))].into());
 
-    t.extend([Line::default(), sides("Inbox".bold(), "", DIM, vec![dim(cut_start(&short(&app.inbox), width.saturating_sub(10)))], width)]);
+    t.extend([
+        Line::default(),
+        sides("Saves to".bold(), "", DIM, vec![dim(cut_start(&short(&app.inbox), width.saturating_sub(12)))], width),
+    ]);
     let state = match (app.receiving, app.arriving) {
         (None, _) => Line::default(),
         (_, true) => vec![ON.fg(ACCENT), " Something is arriving".into()].into(),
         (Some(false), _) if !app.phones.is_empty() => {
             vec![ON.fg(Color::Green), dim(" Phones can send. To receive from PCs too, press s")].into()
         }
-        (Some(false), _) => vec![OFF.fg(Color::Yellow), " Not receiving. Press s to turn it on".into()].into(),
+        (Some(false), _) => vec![OFF.fg(Color::Yellow), " Not receiving from PCs. Press s to turn it on".into()].into(),
         _ if app.setup.as_ref().is_some_and(|s| !s.warnings.is_empty()) => {
             vec![ON.fg(Color::Yellow), " Receiving, but something may block it. See settings".into()].into()
         }
@@ -251,9 +261,9 @@ fn home(app: &App, width: usize, room: usize) -> (Lines, Keys) {
     }
     let enter = if pair { "pair" } else { "send" };
     let last = if app.files.is_empty() { ("q", "quit") } else { ("Esc", "cancel") };
-    let mut k = keys(&[("Enter", enter), ("o", "open inbox"), ("s", "settings")]);
+    let mut k = keys(&[("Enter", enter), ("o", "open folder"), ("s", "settings")]);
     if !pair {
-        k.extend(keys(&[("p", "pair"), ("x", "remove PC")]));
+        k.extend(keys(&[("p", "pair"), ("x", if app.row < app.pcs.len() { "remove PC" } else { "disconnect" })]));
     }
     k.push((last.0, last.1.into()));
     (t, k)
@@ -261,11 +271,13 @@ fn home(app: &App, width: usize, room: usize) -> (Lines, Keys) {
 
 fn pick(app: &App, p: &Picker, width: usize, room: usize) -> (Lines, Keys) {
     let place = p.dir.as_deref().map_or("Drives".into(), short);
-    let mut t = vec![title(format!("Send to {}", p.to))];
+    let saving = p.want == Want::Folder;
+    let mut t = vec![title(if saving { "Where to save files".into() } else { format!("Send to {}", p.to) })];
     let order = if p.newest { "newest first" } else { "by name" };
     t.push(sides("".into(), &cut_start(&place, width.saturating_sub(16)), DIM, vec![dim(order)], width));
     t.push(if p.text.is_empty() {
-        vec!["/ ".fg(ACCENT), dim("type to filter, or drop files on this window")].into()
+        vec!["/ ".fg(ACCENT), dim(if saving { "type to filter, or type a path" } else { "type to filter, or drop files on this window" })]
+            .into()
     } else {
         vec!["/ ".fg(ACCENT), cut_start(&p.text, width.saturating_sub(4)).into(), "▌".fg(ACCENT)].into()
     });
@@ -278,7 +290,7 @@ fn pick(app: &App, p: &Picker, width: usize, room: usize) -> (Lines, Keys) {
         let on = i == p.row;
         let chosen = p.is_chosen(e);
         let mark = if chosen { format!("{DONE} ").fg(Color::Green) } else { "  ".into() };
-        let name = if e.folder && p.dir.is_some() { format!("{}\\", e.name) } else { e.name.clone() };
+        let name = if e.folder && p.dir.is_some() && e.name != HERE { format!("{}\\", e.name) } else { e.name.clone() };
         let details = if e.folder { String::new() } else { size(e.size) };
         let when = e.modified.map(ago).unwrap_or_default();
         let mut line = sides(mark, &name, row_style(on), vec![dim(format!("{details:>9}  {when:>12}"))], width - 2);
@@ -301,7 +313,10 @@ fn pick(app: &App, p: &Picker, width: usize, room: usize) -> (Lines, Keys) {
         Line::default()
     });
     let enter = match p.chosen.len() {
+        _ if saving && p.current().is_some_and(|e| e.name == HERE) && !is_path(&p.text) => "save here".into(),
+        _ if saving => "open".into(),
         _ if is_path(&p.text) => "add".into(),
+        0 if p.want == Want::Files && p.current().is_some_and(|e| e.folder) => "open".into(),
         _ if p.dir.is_none() => "open".into(),
         0 => "send this".into(),
         n => format!("send {}", plural(n, "item")),
@@ -315,7 +330,9 @@ fn pick(app: &App, p: &Picker, width: usize, room: usize) -> (Lines, Keys) {
     };
     let sort = if p.newest { "by name" } else { "newest first" };
     let mut k: Keys = if count == 0 && p.chosen.is_empty() && !is_path(&p.text) { vec![] } else { vec![("Enter", enter)] };
-    if p.dir.is_some() {
+    if saving {
+        k.extend(keys(&[("← →", "folders")]));
+    } else if p.dir.is_some() {
         k.extend(keys(&[("Space", "select"), ("← →", "folders"), ("Tab", sort), ("Ctrl+A", "all")]));
     }
     k.push(("Esc", back.into()));
@@ -529,10 +546,10 @@ fn settings(app: &App, row: usize, busy: Option<&'static str>, width: usize) -> 
     };
     let setup = app.setup.as_ref();
     let rows = [
-        ("Receive files", state(app.receiving, "on", "off")),
+        ("Save files to", dim(cut_start(&short(&app.inbox), width.saturating_sub(18)))),
+        ("Receive from PCs", state(app.receiving, "on", "off")),
         ("Firewall and start at login", state(setup.map(|s| s.login), "set up", "not set up")),
         ("Send to menu in Explorer", setup.map_or(dim("checking"), |s| if s.menu { "on".fg(Color::Green) } else { dim("off") })),
-        ("Inbox", dim(cut_start(&short(&app.inbox), width.saturating_sub(12)))),
     ];
     for (i, (name, value)) in rows.into_iter().enumerate() {
         t.push(sides(marker(i == row), name, row_style(i == row), vec![value], width));
@@ -542,10 +559,10 @@ fn settings(app: &App, row: usize, busy: Option<&'static str>, width: usize) -> 
         t.extend([moving(app, width.min(46)), Line::default(), Line::from(b)]);
     } else {
         let help = match row {
-            0 => "Lets your paired PCs send files here while this PC is on.",
-            1 => "Lets other PCs reach this one, and starts receiving when you log in. Windows asks for admin approval.",
-            2 => "Shows your paired PCs when you right-click a file and choose Send to.",
-            _ => "Opens the folder where files arrive.",
+            1 => "Lets your paired PCs send files here while this PC is on.",
+            2 => "Lets other PCs reach this one, and starts receiving when you log in. Windows asks for admin approval.",
+            3 => "Shows your paired PCs when you right-click a file and choose Send to.",
+            _ => "The folder for everything that arrives, from phones and PCs.",
         };
         t.extend(wrapped(help, width, DIM));
         for w in setup.iter().flat_map(|s| &s.warnings) {
@@ -553,8 +570,7 @@ fn settings(app: &App, row: usize, busy: Option<&'static str>, width: usize) -> 
             t.extend(wrapped(&for_app(w), width, Style::new().fg(Color::Yellow)));
         }
     }
-    let enter = if row == 3 { "open" } else { "change" };
-    (t, if busy.is_some() { keys(&[("Esc", "back")]) } else { keys(&[("Enter", enter), ("Esc", "back")]) })
+    (t, if busy.is_some() { keys(&[("Esc", "back")]) } else { keys(&[("Enter", "change"), ("o", "open folder"), ("Esc", "back")]) })
 }
 
 /// Warnings name a command. Here the same thing is a row in the list.
@@ -624,9 +640,9 @@ mod tests {
             bytes_sent: 1,
             skipped: vec![(r"C:\x\.env".into(), "looks like a secret. Add --include-secrets to send it".into())],
         };
-        let mut picker = Picker::new("laptop", Some(files.into()));
+        let mut picker = Picker::new("laptop", Want::Anything, Some(files.into()));
         picker.chosen = vec![files.join("clip 1.mp4"), files.join("videos")];
-        let mut typed = Picker::new("laptop", Some(files.into()));
+        let mut typed = Picker::new("laptop", Want::Anything, Some(files.into()));
         typed.paste("nothing like this");
         let failed = |kind, text: &str| Screen::Failed { to: "laptop".into(), files: vec!["a.zip".into()], error: Error::new(kind, text) };
         let pair = |typed: &str, address: &str, busy, problem: Option<&str>| {
@@ -648,8 +664,9 @@ mod tests {
             ("home", Screen::Home),
             ("remove", Screen::Remove(peer)),
             ("pick", Screen::Pick(picker)),
+            ("folder", Screen::Pick(Picker::new("", Want::Folder, Some(files.into())))),
             ("pick nothing", Screen::Pick(typed)),
-            ("drives", Screen::Pick(Picker::new("laptop", None))),
+            ("drives", Screen::Pick(Picker::new("laptop", Want::Anything, None))),
             ("connecting", sending_with(0, false)),
             ("sending", sending_with(620_000_000, false)),
             ("finishing", sending_with(1_000_000_000, false)),
@@ -734,14 +751,15 @@ mod tests {
     fn phones_show_what_arrives() {
         let dir = tempfile::tempdir().unwrap();
         let mut a = app(dir.path());
-        let phone = |name: &str, away, arrived, now| crate::phone::View { name: name.into(), away, arrived, now };
+        let phone =
+            |name: &str, away, arrived, now| crate::phone::View { name: name.into(), away, arrived, sent: arrived, waiting: 0, now };
         a.phones = vec![
             phone("iPhone", false, 3, Some(("IMG_2042.mov".into(), 62, Some(9_500_000)))),
             phone("iPhone 2", true, 0, Some(("IMG_1.mov".into(), 40, None))),
             phone("iPad", false, 1, None),
         ];
         let shown = text(&a, 80, 24);
-        for part in ["● iPhone ", "IMG_2042.mov    62%   9.5 MB/s", "paused at 40%", "1 file arrived"] {
+        for part in ["● iPhone ", "IMG_2042.mov    62%   9.5 MB/s", "paused at 40%", "1 file arrived, 1 file sent"] {
             assert!(shown.contains(part), "{part}:\n{shown}");
         }
     }

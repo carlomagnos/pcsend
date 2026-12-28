@@ -6,9 +6,11 @@ pcsend sends files and folders to another PC you own, over LAN or Tailscale. It 
 
 The app, and the commands `send`, `devices`, `menu`, `pair` and `receive`, on 64-bit Windows.
 
-Not included: syncing folders, Git history, sending to phones, macOS and Linux. An earlier version synced projects too. It was removed because Git and GitHub do that well, and it was the only part that could change or delete existing files. Commit `c0439ef` is the last one that has it.
+Not included: syncing folders, Git history, macOS and Linux. An earlier version synced projects too. It was removed because Git and GitHub do that well, and it was the only part that could change or delete existing files. Commit `c0439ef` is the last one that has it.
 
 TCP with TLS 1.3 was chosen over QUIC because it uses less CPU on a fast LAN.
+
+`<inbox>\.pcsend\arrived` lists what arrived, because the inbox is normally Downloads, which has other files too.
 
 ## Phones
 
@@ -18,6 +20,7 @@ TCP with TLS 1.3 was chosen over QUIC because it uses less CPU on a fast LAN.
 - PCs and phones share one code object, so there are 3 tries in total and one use.
 - Keys are only in memory. Closing pcsend disconnects every phone.
 - Files travel in 2 MiB pieces, 3 at a time. A lost request is encrypted again and repeated, and repeating a message changes nothing. Files are written to `<inbox>\.pcsend\phone`, then moved into the inbox under the first free name.
+- The page asks every second which files it can get, and then for their pieces. It can only read files that were chosen for it. It keeps them until the person saves them, because a page without HTTPS cannot write to disk or share.
 - Requests must name an address of this PC, and must not come from another website.
 
 [phone-plan.md](phone-plan.md) has the reasons, and what is still missing.

@@ -4,7 +4,7 @@
 //! certificate this PC made itself. `pcsend_phone` encrypts everything after that.
 
 use crate::config::{Config, random_hex};
-use crate::error::{Context, Error, Kind, Result};
+use crate::error::{Context, Error, Kind, Result, err};
 use crate::look::Meter;
 use crate::pair::Code;
 use crate::{files, net, paths, send, transfer};
@@ -40,7 +40,18 @@ struct Upload {
     name: String,
     path: PathBuf,
     file: Arc<File>,
+    /// Where it goes. Settings can change while it arrives.
+    inbox: PathBuf,
     modified: u64,
+    pieces: HashSet<u64>,
+    meter: Meter,
+}
+
+/// A file for the phone, which asks for its pieces.
+struct Offered {
+    id: u32,
+    name: String,
+    file: Arc<File>,
     pieces: HashSet<u64>,
     meter: Meter,
 }
@@ -51,6 +62,10 @@ struct Phone {
     seen: Instant,
     uploads: HashMap<u32, Upload>,
     finished: HashSet<u32>,
+    offered: Vec<Offered>,
+    /// How many files were offered, and how many of them arrived.
+    count: u32,
+    sent: usize,
 }
 
 #[derive(Default)]
@@ -79,8 +94,11 @@ pub struct View {
     pub name: String,
     /// Phones pause a page when the screen is off.
     pub away: bool,
+    /// Files from it, files it got, and files it did not get yet.
     pub arrived: usize,
-    /// Name, percent and speed of what is arriving.
+    pub sent: usize,
+    pub waiting: usize,
+    /// Name, percent and speed of what is on its way, in either direction.
     pub now: Option<(String, u64, Option<u64>)>,
 }
 
@@ -156,13 +174,50 @@ impl Phones {
         s.code = code;
     }
 
+    /// Lets a phone have these files. It gets them the next time its page asks.
+    pub fn offer(&self, phone: &str, files: &[PathBuf]) -> Result<()> {
+        let open = |path: &PathBuf| {
+            let what = || format!("cannot read {}", path.display());
+            let file = File::open(path).context(what())?;
+            let m = file.metadata().context(what())?;
+            if m.is_dir() {
+                return err(Kind::Usage, "phones cannot take folders. Choose the files inside");
+            }
+            let mut meter = Meter::default();
+            meter.add(Instant::now(), 0, m.len());
+            let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            Ok(Offered { id: 0, name, file: file.into(), pieces: HashSet::new(), meter })
+        };
+        let files = files.iter().map(open).collect::<Result<Vec<_>>>()?;
+        let mut s = self.server.state.lock().unwrap();
+        let Some(p) = s.phones.values_mut().find(|p| p.name == phone) else {
+            return err(Kind::DeviceOffline, format!("{phone} is no longer connected"));
+        };
+        for mut f in files {
+            p.count += 1;
+            f.id = p.count;
+            p.offered.push(f);
+        }
+        Ok(())
+    }
+
+    pub fn disconnect(&self, phone: &str) {
+        self.server.state.lock().unwrap().phones.retain(|_, p| p.name != phone);
+    }
+
     pub fn list(&self) -> Vec<View> {
         let s = self.server.state.lock().unwrap();
-        let view = |p: &Phone| View {
-            name: p.name.clone(),
-            away: p.seen.elapsed() > Duration::from_secs(15),
-            arrived: p.finished.len(),
-            now: p.uploads.values().next().map(|u| (u.name.clone(), u.meter.percent(), u.meter.speed())),
+        let view = |p: &Phone| {
+            let from = p.uploads.values().next().map(|u| (&u.name, &u.meter));
+            let to = p.offered.iter().find(|o| !o.pieces.is_empty()).map(|o| (&o.name, &o.meter));
+            View {
+                name: p.name.clone(),
+                away: p.seen.elapsed() > Duration::from_secs(8),
+                arrived: p.finished.len(),
+                sent: p.sent,
+                waiting: p.offered.len(),
+                now: from.or(to).map(|(name, m)| (name.clone(), m.percent(), m.speed())),
+            }
         };
         let mut all: Vec<View> = s.phones.values().map(view).collect();
         all.sort_by(|a, b| a.name.cmp(&b.name));
@@ -206,7 +261,16 @@ impl Server {
             let kind = device(agent);
             let taken = |n: &str| s.phones.values().any(|p| p.name == n);
             let name = (1..).map(|i| if i == 1 { kind.into() } else { format!("{kind} {i}") }).find(|n| !taken(n)).expect("endless");
-            let phone = Phone { name: name.clone(), session, seen: Instant::now(), uploads: HashMap::new(), finished: HashSet::new() };
+            let phone = Phone {
+                name: name.clone(),
+                session,
+                seen: Instant::now(),
+                uploads: HashMap::new(),
+                finished: HashSet::new(),
+                offered: vec![],
+                count: 0,
+                sent: 0,
+            };
             s.phones.insert(*id, phone);
             (name, mine)
         };
@@ -215,7 +279,7 @@ impl Server {
     }
 
     fn message(&self, mut body: Vec<u8>) -> Reply {
-        let gone = || no(401, "pcsend was closed on the PC. Enter the new code");
+        let gone = || no(401, "Not connected to the PC any more. Enter its new code");
         let id = *body.first_chunk::<SESSION>().ok_or_else(gone)?;
         let (counter, length) = {
             let mut s = self.state.lock().unwrap();
@@ -224,38 +288,43 @@ impl Server {
             phone.seen = Instant::now();
             (counter, content.len())
         };
-        self.act(&id, &body[HEAD..HEAD + length])?;
+        let reply = self.act(&id, &body[HEAD..HEAD + length])?;
         let s = self.state.lock().unwrap();
-        Ok(s.phones.get(&id).ok_or_else(gone)?.session.reply(counter, vec![]))
+        Ok(s.phones.get(&id).ok_or_else(gone)?.session.reply(counter, reply))
     }
 
     /// Does what a genuine message says. Doing the same twice is harmless, since answers get lost.
-    fn act(&self, id: &Id, content: &[u8]) -> std::result::Result<(), (u16, String)> {
+    fn act(&self, id: &Id, content: &[u8]) -> Reply {
         let bad = || no(400, "The PC did not understand this. Load the page again");
         let failed = |e: Error| match e.kind {
             Kind::DiskFull => no(507, "The PC's disk is full"),
             _ => no(500, format!("The PC cannot save this: {}", e.message)),
         };
         let (kind, rest) = content.split_first().ok_or_else(bad)?;
+        // The page is there, and asks which files it can get.
         if *kind == 0 {
-            return Ok(());
+            let s = self.state.lock().unwrap();
+            let offered = s.phones.get(id).map_or(&[][..], |p| &p.offered);
+            let list: Vec<_> = offered.iter().map(|o| serde_json::json!({"id": o.id, "name": o.name, "size": o.meter.total})).collect();
+            return Ok(serde_json::Value::from(list).to_string().into_bytes());
         }
         let (number, rest) = rest.split_first_chunk().ok_or_else(bad)?;
         let (value, data) = rest.split_first_chunk().ok_or_else(bad)?;
         let (number, value) = (u32::from_le_bytes(*number), u64::from_le_bytes(*value));
         let mut s = self.state.lock().unwrap();
         let phone = s.phones.get_mut(id).ok_or_else(bad)?;
-        if phone.finished.contains(&number) {
-            return Ok(());
+        if *kind <= 3 && phone.finished.contains(&number) {
+            return Ok(vec![]);
         }
         match kind {
             // A new file: its size, when it was changed, and its name.
-            1 if phone.uploads.contains_key(&number) => Ok(()),
+            1 if phone.uploads.contains_key(&number) => Ok(vec![]),
             1 => {
                 let (modified, name) = data.split_first_chunk().ok_or_else(bad)?;
                 // The page sends one at a time, so others were given up.
                 phone.uploads.drain().for_each(|(_, u)| drop(std::fs::remove_file(u.path)));
-                let folder = self.folder().map_err(failed)?;
+                let inbox = self.config.inbox().map_err(failed)?;
+                let folder = inbox.join(".pcsend").join("phone");
                 let create = std::fs::create_dir_all(&folder).context("cannot create the inbox");
                 create.map_err(failed)?;
                 send::hide(folder.parent().expect("has a parent"));
@@ -267,8 +336,8 @@ impl Server {
                 let mut meter = Meter::default();
                 meter.add(Instant::now(), 0, value);
                 let (name, modified) = (safe_name(&String::from_utf8_lossy(name)), u64::from_le_bytes(*modified));
-                phone.uploads.insert(number, Upload { name, path, file: file.into(), modified, pieces: HashSet::new(), meter });
-                Ok(())
+                phone.uploads.insert(number, Upload { name, path, file: file.into(), inbox, modified, pieces: HashSet::new(), meter });
+                Ok(vec![])
             }
             // A piece, and where it belongs.
             2 => {
@@ -291,7 +360,7 @@ impl Server {
                     let done = u.meter.done + data.len() as u64;
                     u.meter.add(Instant::now(), done, size);
                 }
-                Ok(())
+                Ok(vec![])
             }
             3 => {
                 let u = phone.uploads.get(&number).ok_or_else(bad)?;
@@ -299,11 +368,45 @@ impl Server {
                     return Err(bad());
                 }
                 files::set_time(&u.path, ((u.modified / 1000) as i64, (u.modified % 1000) as u32 * 1_000_000));
-                let inbox = self.config.inbox().map_err(failed)?;
-                send::place(&inbox, &u.path, &u.name, false).map_err(failed)?;
+                send::place(&u.inbox, &u.path, &u.name, false).map_err(failed)?;
                 phone.uploads.remove(&number);
                 phone.finished.insert(number);
-                Ok(())
+                Ok(vec![])
+            }
+            // A piece of an offered file.
+            4 => {
+                let changed = || no(410, "This file was changed or removed on the PC");
+                let o = phone.offered.iter().find(|o| o.id == number).ok_or_else(changed)?;
+                let (file, size) = (o.file.clone(), o.meter.total);
+                if value % PIECE != 0 || value >= size {
+                    return Err(bad());
+                }
+                drop(s);
+                let mut piece = vec![0; PIECE.min(size - value) as usize];
+                let mut done = 0;
+                while done < piece.len() {
+                    match file.seek_read(&mut piece[done..], value + done as u64) {
+                        Ok(n) if n > 0 => done += n,
+                        _ => return Err(changed()),
+                    }
+                }
+                let mut s = self.state.lock().unwrap();
+                if let Some(o) = s.phones.get_mut(id).and_then(|p| p.offered.iter_mut().find(|o| o.id == number))
+                    && o.pieces.insert(value)
+                {
+                    let done = o.meter.done + piece.len() as u64;
+                    o.meter.add(Instant::now(), done, size);
+                }
+                Ok(piece)
+            }
+            // The phone has all of it, or gave up.
+            5 => {
+                let before = phone.offered.len();
+                phone.offered.retain(|o| o.id != number);
+                if value == 1 && phone.offered.len() < before {
+                    phone.sent += 1;
+                }
+                Ok(vec![])
             }
             _ => Err(bad()),
         }
@@ -452,8 +555,17 @@ mod tests {
         }
 
         fn say(&mut self, kind: u8, number: u32, value: u64, data: &[u8]) -> u16 {
+            self.ask(kind, number, value, data).0
+        }
+
+        fn ask(&mut self, kind: u8, number: u32, value: u64, data: &[u8]) -> (u16, Vec<u8>) {
             let r = self.request(&[&[kind][..], &number.to_le_bytes(), &value.to_le_bytes(), data].concat());
-            post(self.port, "/message", "", &r).0
+            let counter = u32::from_le_bytes(r[SESSION..HEAD].try_into().unwrap());
+            let (status, mut reply) = post(self.port, "/message", "", &r);
+            if status == 200 {
+                reply = self.phone.as_ref().unwrap().open(counter, &mut reply).unwrap().to_vec();
+            }
+            (status, reply)
         }
 
         fn send(&mut self, number: u32, name: &str, data: &[u8]) {
@@ -496,7 +608,38 @@ mod tests {
         // Finishing twice, because an answer was lost, does not save it twice.
         assert_eq!(b.say(3, 1, 0, b""), 200);
         assert_eq!(phones.list()[0].arrived, 3);
+        // Only what arrived is listed, the newest first.
+        std::fs::write(inbox.join("mine.txt"), "").unwrap();
+        let names: Vec<String> = send::arrived(&inbox).into_iter().map(|a| a.0).collect();
+        assert_eq!(names, [".._.._a_b_.txt", "IMG_1 (2).mov", "IMG_1.mov"]);
         assert!(!inbox.join("IMG_1 (3).mov").exists());
+    }
+
+    #[test]
+    fn a_phone_gets_only_what_was_chosen_for_it() {
+        let (dir, phones, port, _, code) = start();
+        let (mut b, _) = Browser::pair(port, &code.digits);
+        assert_eq!(b.ask(0, 0, 0, b"").1, b"[]");
+        let large: Vec<u8> = (0..PIECE as usize + 9).map(|i| (i * 5 / 3) as u8).collect();
+        let (a, empty) = (dir.path().join("año \"1\".mov".replace('"', "'")), dir.path().join("empty"));
+        std::fs::write(&a, &large).unwrap();
+        std::fs::write(&empty, "").unwrap();
+        assert!(phones.offer("iPhone", &[a.clone(), dir.path().into()]).is_err(), "folders");
+        assert!(phones.offer("iPad", std::slice::from_ref(&a)).is_err(), "not connected");
+        phones.offer("iPhone", &[a, empty]).unwrap();
+        let list: serde_json::Value = serde_json::from_slice(&b.ask(0, 0, 0, b"").1).unwrap();
+        assert_eq!(list, serde_json::json!([{"id": 1, "name": "año '1'.mov", "size": large.len()}, {"id": 2, "name": "empty", "size": 0}]));
+        let got = [b.ask(4, 1, 0, b"").1, b.ask(4, 1, PIECE, b"").1].concat();
+        assert!(got == large);
+        assert_eq!(phones.list()[0].now.as_ref().unwrap().1, 100);
+        assert_eq!(b.say(4, 1, 1, b""), 400);
+        assert_eq!(b.say(4, 1, PIECE * 2, b""), 400);
+        assert_eq!(b.say(4, 3, 0, b""), 410);
+        assert_eq!((b.say(5, 1, 1, b""), b.say(5, 1, 1, b""), b.say(5, 2, 0, b"")), (200, 200, 200));
+        let v = &phones.list()[0];
+        assert_eq!((v.sent, v.waiting), (1, 0));
+        phones.disconnect("iPhone");
+        assert_eq!(b.say(0, 0, 0, b""), 401);
     }
 
     #[test]

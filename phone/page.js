@@ -120,6 +120,7 @@ $("code").addEventListener("input", async (e) => {
   try {
     await pair(code);
     show(false);
+    status();
     run();
   } catch (e) {
     show(true);
@@ -137,18 +138,25 @@ let running = false, offline = false, number = 0, speed = [];
 function status() {
   const live = items.filter((i) => i.state !== "failed"), done = live.filter((i) => i.state === "done").length, failed = items.length - live.length;
   const total = live.reduce((n, i) => n + i.file.size, 0), sent = live.reduce((n, i) => n + i.sent, 0);
-  $("send").classList.toggle("empty", !items.length);
+  $("send").classList.toggle("empty", !items.length && $("from").hidden);
   $("choose").textContent = items.length ? "Send more" : "Choose photos or files";
-  if (!items.length) return;
+  if (!items.length) {
+    if (offline) $("note").textContent = "Cannot reach the PC. Is pcsend still open?";
+    else if (!$("from").hidden) $("note").textContent = "Connected";
+    return;
+  }
   const all = done === live.length;
   const text = !live.length ? "Nothing was sent" : all ? (done === 1 ? "It arrived" : `All ${done} arrived`) : `Sending ${done + 1} of ${live.length}`;
   if ($("title").textContent !== text) { $("title").textContent = text; if (all) $("heard").textContent = text; }
   const [first, last] = [speed[0], speed.at(-1)], rate = speed.length > 1 && last[0] - first[0] > 1000 ? (last[1] - first[1]) / (last[0] - first[0]) * 1000 : 0;
   const left = rate ? Math.ceil((total - sent) / rate) : 0;
-  $("note").textContent = offline ? "Looking for the PC. It continues by itself"
-    : all ? (failed ? `${files(failed)} could not be sent` : `${size(total)}. You can close this page`)
+  $("note").textContent = offline ? (all ? "Cannot reach the PC. Is pcsend still open?" : "Looking for the PC. It continues by itself")
+    : all ? (failed ? `${files(failed)} could not be sent` : `${size(total)}. ${[...got.values()].some((g) => !g.saved) ? "Save the files from the PC before you close this page" : "You can close this page"}`)
     : `${size(sent)} of ${size(total)}` + (rate ? `, ${size(rate)}/s, ${left < 60 ? `${left} s` : `${Math.ceil(left / 60)} min`} left` : ". Keep this page open");
 }
+
+/** The PC answered. */
+function online() { if (offline) { offline = false; status(); } }
 
 function draw(item) {
   item.li.style.setProperty("--part", `${item.part}%`);
@@ -158,15 +166,21 @@ function draw(item) {
   status();
 }
 
-function add(file) {
-  const li = make("li", "item plain"), dot = file.name.lastIndexOf(".");
+/** A square with the kind and name of a file, until there is a picture of it. */
+function tile(name, li) {
+  const dot = name.lastIndexOf(".");
   // Twice: the colored copy covers the other one as the file arrives, so the text can be read at every point.
   for (const layer of ["grey", "color"]) {
     const side = make("span", layer, li);
     side.ariaHidden = "true";
-    make("span", "kind", side).textContent = dot > 0 ? file.name.slice(dot + 1, dot + 6).toUpperCase() : "File";
-    make("span", "name", side).textContent = file.name;
+    make("span", "kind", side).textContent = dot > 0 ? name.slice(dot + 1, dot + 6).toUpperCase() : "File";
+    make("span", "name", side).textContent = name;
   }
+}
+
+function add(file) {
+  const li = make("li", "item plain");
+  tile(file.name, li);
   const percent = make("span", "percent", li);
   percent.ariaHidden = "true";
   const item = { file, li, percent, heard: make("span", "heard", li), part: 0, sent: 0, state: "waiting" };
@@ -228,7 +242,7 @@ function progress(item, bytes) {
 async function upload(item) {
   const { file } = item, id = ++number, time = new Uint8Array(8);
   const lost = () => { offline = true; status(); };
-  const say = async (...content) => { await ask(content, lost); offline = false; };
+  const say = async (...content) => { await ask(content, lost); online(); };
   new DataView(time.buffer).setBigUint64(0, BigInt(Math.max(0, file.lastModified || Date.now())), true);
   item.state = "sending"; item.sent = 0; item.part = 0;
   draw(item);
@@ -276,6 +290,10 @@ async function run() {
 function gone(e) {
   if (!session) return;
   session = undefined; offline = false; number = 0;
+  // Numbers start again. What arrived stays, so it can still be saved.
+  got.forEach((g) => g.url || g.row.remove());
+  got = new Map();
+  $("from").hidden = !$("got").children.length;
   show(true);
   hint(e.message, true);
 }
@@ -284,14 +302,109 @@ $("files").addEventListener("change", (e) => { choose(e.target.files); e.target.
 addEventListener("dragover", (e) => { e.preventDefault(); $("send").classList.add("drop"); });
 addEventListener("dragleave", () => $("send").classList.remove("drop"));
 addEventListener("drop", (e) => { e.preventDefault(); $("send").classList.remove("drop"); if (session) choose(e.dataTransfer.files); });
-addEventListener("beforeunload", (e) => { if (running) e.preventDefault(); });
+addEventListener("beforeunload", (e) => { if (running || [...got.values()].some((g) => g.url && !g.saved)) e.preventDefault(); });
 
-// Shows the PC that this phone is here, and notices when pcsend closes.
-setInterval(async () => {
-  if (!session || running || document.hidden) return;
-  const mine = session;
-  try { await ask([new Uint8Array([0])], () => { if (session !== mine) throw new Refused("Paired again"); offline = true; $("note").textContent = "Cannot reach the PC. Is pcsend still open?"; }); offline = false; status(); }
-  catch (e) { if (e instanceof Gone && session === mine) gone(e); }
-}, 5000);
+// ---- Files from the PC
+
+const TYPES = { jpg: "image/jpeg", jpeg: "image/jpeg", png: "image/png", gif: "image/gif", webp: "image/webp", heic: "image/heic", heif: "image/heic",
+  mp4: "video/mp4", m4v: "video/mp4", mov: "video/quicktime", webm: "video/webm", mp3: "audio/mpeg", m4a: "audio/mp4", pdf: "application/pdf", txt: "text/plain" };
+/** iPads say that they are Macs. */
+const apple = /iPhone|iPad/.test(navigator.userAgent) || (/Mac/.test(navigator.userAgent) && navigator.maxTouchPoints > 1);
+/** What the PC offered, by its number. */
+let got = new Map(), gets = Promise.resolve();
+
+function say(entry, text, bad) { entry.text.textContent = text; entry.text.className = bad ? "bad" : ""; }
+
+function offered({ id, name, size: bytes }, top) {
+  const li = make("li", "row"), box = make("span", "item plain", li), what = make("span", "what", li);
+  tile(name, box);
+  make("b", "", what).textContent = name;
+  const entry = { id, name, size: bytes, li: box, row: li, text: make("span", "", what), mine: session };
+  got.set(id, entry);
+  $("got").insertBefore(li, top);
+  $("from").hidden = false;
+  status();
+  if (apple) $("where").textContent = "Saved files go to the Files app. Photos can go to Photos.";
+  say(entry, `${size(bytes)}, waiting`);
+  gets = gets.then(() => get(entry));
+}
+
+/** Gets the pieces, a few at once. They are only in this page until the person saves the file. */
+async function get(entry) {
+  const parts = [], lost = () => { if (session !== entry.mine) throw new Refused("Paired again"); offline = true; status(); };
+  let next = 0, have = 0, failed;
+  const worker = async () => {
+    while (next < entry.size && !failed) {
+      const from = next;
+      next += PIECE;
+      const data = await ask([numbers(4, entry.id, from)], lost);
+      online();
+      // As a blob, the browser can move it out of memory.
+      parts[from / PIECE] = new Blob([data]);
+      have += data.length;
+      const percent = Math.floor(100 * have / entry.size);
+      entry.li.style.setProperty("--part", `${percent}%`);
+      say(entry, `${size(entry.size)}, ${percent}%`);
+    }
+  };
+  try {
+    if (session !== entry.mine) throw new Refused("Paired again");
+    await Promise.all(Array.from({ length: AT_ONCE }, () => worker().catch((e) => { failed = e; throw e; })));
+    await ask([numbers(5, entry.id, 1)], lost);
+  } catch (e) {
+    if (e instanceof Gone && session === entry.mine) gone(e);
+    else say(entry, `${e.message}. Send it again`, true);
+    return;
+  }
+  entry.li.style.setProperty("--part", "100%");
+  entry.file = new Blob(parts, { type: TYPES[entry.name.split(".").pop().toLowerCase()] ?? "application/octet-stream" });
+  entry.url = URL.createObjectURL(entry.file);
+  say(entry, size(entry.size));
+  $("heard").textContent = `${entry.name} is ready to save`;
+  const save = make("button", "save", entry.row);
+  save.textContent = "Save";
+  save.setAttribute("aria-label", `Save ${entry.name}`);
+  save.onclick = () => { entry.saved = true; status(); save.classList.add("used"); if (apple && entry.shown) large(entry); else toFiles(entry); };
+  previews = previews.then(() => preview(entry)).then(() => { entry.shown = entry.file.type.startsWith("image/") && !entry.li.classList.contains("plain"); });
+}
+
+function toFiles(entry) {
+  const a = document.createElement("a");
+  a.href = entry.url;
+  a.download = entry.name;
+  document.body.append(a);
+  a.click();
+  a.remove();
+}
+
+/** A page without HTTPS cannot put pictures in Photos, but the person can from here. */
+function large(entry) {
+  $("large").src = entry.url;
+  $("large").alt = entry.name;
+  $("tofiles").onclick = () => toFiles(entry);
+  $("photo").showModal();
+}
+$("close").onclick = () => $("photo").close();
+
+/** Shows the PC that this phone is here, asks what it has, and notices when pcsend closes. */
+async function listen() {
+  for (;;) {
+    await wait(1000);
+    if (!session || document.hidden) continue;
+    const mine = session;
+    const lost = () => { if (session !== mine) throw new Refused("Paired again"); offline = true; status(); };
+    try {
+      const list = JSON.parse(new TextDecoder().decode(await ask([new Uint8Array([0])], lost)));
+      if (session !== mine) continue;
+      online();
+      // New ones go above the older ones.
+      const top = $("got").firstChild;
+      list.filter((o) => !got.has(o.id)).forEach((o) => offered(o, top));
+    } catch (e) {
+      if (e instanceof Gone && session === mine) gone(e);
+    }
+  }
+}
 
 show(true);
+listen();

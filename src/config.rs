@@ -95,8 +95,7 @@ impl Config {
         if std::env::var_os("PCSEND_HOME").is_some() {
             return Ok(self.home.join("inbox"));
         }
-        let user = std::env::var_os("USERPROFILE").ok_or_else(|| Error::new(Kind::Setup, "USERPROFILE is not set"))?;
-        Ok(PathBuf::from(user).join("Downloads").join("pcsend"))
+        downloads()
     }
 
     pub fn port(&self) -> Result<u16> {
@@ -181,6 +180,25 @@ impl Config {
         let key = dpapi(&std::fs::read(&key_path).context("cannot read this PC's key")?, false)?;
         Ok(Identity { fingerprint: fingerprint(&cert), cert, key })
     }
+}
+
+/// The Downloads folder, also when it was moved to another drive.
+pub fn downloads() -> Result<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::System::Com::CoTaskMemFree;
+    use windows_sys::Win32::UI::Shell::{FOLDERID_Downloads, SHGetKnownFolderPath};
+    let mut text = std::ptr::null_mut();
+    // SAFETY: Windows returns a null-terminated string, which is copied and then freed.
+    let found = unsafe {
+        let ok = SHGetKnownFolderPath(&FOLDERID_Downloads, 0, std::ptr::null_mut(), &mut text) == 0 && !text.is_null();
+        let path = ok.then(|| {
+            let length = (0..).take_while(|&i| *text.add(i) != 0).count();
+            PathBuf::from(std::ffi::OsString::from_wide(std::slice::from_raw_parts(text, length)))
+        });
+        CoTaskMemFree(text as _);
+        path
+    };
+    found.ok_or_else(|| Error::new(Kind::Setup, "Windows does not say where Downloads is. Choose a folder in settings"))
 }
 
 /// Encrypts or decrypts with a key only the current Windows user has.

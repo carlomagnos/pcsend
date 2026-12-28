@@ -3,10 +3,11 @@
 //! Slow work runs on other threads, which report back with a `Msg`. Only this
 //! file changes what is shown, and `view.rs` draws it.
 
+use crate::config;
 use crate::config::{Config, Peer};
-use crate::error::{Error, Kind, Result, err};
+use crate::error::{Context, Error, Kind, Result, err};
 use crate::look::{self, Meter};
-use crate::picker::{Pick, Picker};
+use crate::picker::{Pick, Picker, Want};
 use crate::send::Outcome;
 use crate::{menu, net, pair, phone, send, service, staging, view};
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -40,6 +41,7 @@ pub struct Arrival {
 
 /// What is cheap to look at, and looked at every second.
 pub struct Local {
+    inbox: PathBuf,
     peers: Vec<Peer>,
     receiving: bool,
     arriving: bool,
@@ -141,15 +143,8 @@ pub struct App {
 }
 
 fn arrivals(inbox: &Path) -> Vec<Arrival> {
-    let one = |e: std::fs::DirEntry| {
-        let m = e.metadata().ok()?;
-        let name = e.file_name().into_string().ok().filter(|n| n != ".pcsend" && n != "desktop.ini")?;
-        // The change time is the one it had on the other PC.
-        Some(Arrival { name, folder: m.is_dir(), size: m.len(), when: m.created().ok()? })
-    };
-    let mut all: Vec<Arrival> = std::fs::read_dir(inbox).into_iter().flatten().flatten().filter_map(one).collect();
-    all.sort_by_key(|a| std::cmp::Reverse(a.when));
-    all
+    let one = |(name, when, m): (String, SystemTime, std::fs::Metadata)| Arrival { name, folder: m.is_dir(), size: m.len(), when };
+    send::arrived(inbox).into_iter().map(one).collect()
 }
 
 fn look_around(config: &Config) -> Result<Local> {
@@ -159,6 +154,7 @@ fn look_around(config: &Config) -> Result<Local> {
         receiving: service::running(config)?.is_some(),
         arriving: staging::arriving(&inbox.join(".pcsend")),
         arrivals: arrivals(&inbox),
+        inbox,
     })
 }
 
@@ -235,13 +231,27 @@ impl App {
         });
     }
 
+    fn see_phones(&mut self) {
+        self.phones = self.server.as_ref().map(phone::Phones::list).unwrap_or_default();
+        self.row = self.row.min(self.last_row());
+    }
+
+    /// The home screen lists PCs, then phones, then pairing.
+    pub fn last_row(&self) -> usize {
+        self.pcs.len() + self.phones.len()
+    }
+
+    fn phone(&self, row: usize) -> Option<&phone::View> {
+        row.checked_sub(self.pcs.len()).and_then(|i| self.phones.get(i))
+    }
+
     /// Called again and again, also when nothing happened.
     pub fn tick(&mut self) {
         if self.notice.as_ref().is_some_and(|(_, _, at)| at.elapsed() > Duration::from_secs(8)) {
             self.notice = None;
         }
-        self.phones = self.server.as_ref().map(phone::Phones::list).unwrap_or_default();
-        self.sure &= self.phones.iter().any(|p| p.now.is_some());
+        self.see_phones();
+        self.sure &= self.phones.iter().any(|p| p.now.is_some() || p.waiting > 0);
         let idle = matches!(self.screen, Screen::Home | Screen::Pick(_));
         if idle && self.checked.is_none_or(|t| t.elapsed() > Duration::from_secs(20)) {
             self.check_pcs();
@@ -252,8 +262,11 @@ impl App {
         match m {
             Msg::Local(l) => {
                 (self.receiving, self.arriving) = (Some(l.receiving), l.arriving);
-                if let Some(old) = &self.arrivals {
-                    let new: Vec<&Arrival> = l.arrivals.iter().filter(|a| !old.contains(a)).collect();
+                // What was in a folder that was just chosen is not new.
+                let same = std::mem::replace(&mut self.inbox, l.inbox.clone()) == l.inbox;
+                if let Some(old) = self.arrivals.as_ref().filter(|_| same) {
+                    let known = |a: &Arrival| old.iter().any(|o| (&o.name, o.when) == (&a.name, a.when));
+                    let new: Vec<&Arrival> = l.arrivals.iter().filter(|a| !known(a)).collect();
                     match new[..] {
                         [] => {}
                         [one] => self.notice = Some((Tone::Good, format!("{} arrived", one.name), Instant::now())),
@@ -264,7 +277,7 @@ impl App {
                 if l.peers.iter().map(|p| &p.id).ne(self.pcs.iter().map(|p| &p.peer.id)) {
                     let known = |id: &str| self.pcs.iter().find(|p| p.peer.id == id).map_or(Online::Checking, |p| p.online);
                     self.pcs = l.peers.into_iter().map(|peer| Pc { online: known(&peer.id), peer }).collect();
-                    self.row = self.row.min(self.pcs.len());
+                    self.row = self.row.min(self.last_row());
                     self.checked = None;
                 }
             }
@@ -328,7 +341,11 @@ impl App {
                 if matches!(self.screen, Screen::Pair(_)) {
                     self.home();
                 }
-                self.say(Tone::Good, format!("{name} connected. Choose what to send on it"));
+                self.see_phones();
+                if let Some(i) = self.phones.iter().position(|p| p.name == name) {
+                    self.row = self.pcs.len() + i;
+                }
+                self.say(Tone::Good, format!("{name} connected. Press Enter to send to it, or send from it"));
             }
             Msg::Changed(result) => {
                 if let Screen::Settings { busy, .. } = &mut self.screen {
@@ -367,10 +384,10 @@ impl App {
 
     /// Closing forgets the phones, so it asks once while one is sending.
     fn close(&mut self) {
-        let sending = self.phones.iter().find(|p| p.now.is_some()).map(|p| p.name.clone());
+        let sending = self.phones.iter().find(|p| p.now.is_some() || p.waiting > 0).map(|p| p.name.clone());
         match sending {
             Some(name) if !std::mem::replace(&mut self.sure, true) => {
-                self.say(Tone::Bad, format!("{name} is still sending. Press q again to close anyway"));
+                self.say(Tone::Bad, format!("{name} is not finished. Press q again to close anyway"));
             }
             _ => self.quit = true,
         }
@@ -443,22 +460,50 @@ impl App {
     fn set(&mut self, row: usize) {
         let (login, on_menu) = self.setup.as_ref().map_or((false, false), |s| (s.login, s.menu));
         match row {
-            0 if self.receiving == Some(true) => self.change("Stopping", |c| service::stop(c).map(|_| "Other PCs can no longer send here")),
-            0 => self.change("Starting", |c| service::start(c).map(|_| "Other PCs can send here now")),
-            1 if self.setup.is_none() => {}
-            1 if login => self.change("Waiting for Windows to ask for admin approval", |_| {
+            1 if self.receiving == Some(true) => self.change("Stopping", |c| service::stop(c).map(|_| "Other PCs can no longer send here")),
+            1 => self.change("Starting", |c| service::start(c).map(|_| "Other PCs can send here now")),
+            2 if self.setup.is_none() => {}
+            2 if login => self.change("Waiting for Windows to ask for admin approval", |_| {
                 service::uninstall().map(|_| "Removed the firewall rule and start at login")
             }),
-            1 => self.change("Waiting for Windows to ask for admin approval", |c| {
+            2 => self.change("Waiting for Windows to ask for admin approval", |c| {
                 service::install()?;
                 if service::running(c)?.is_none() {
                     service::start(c)?;
                 }
                 Ok("Ready. This PC receives now, and after every restart")
             }),
-            2 if on_menu => self.change("Changing the menu", |_| menu::remove().map(|_| "Removed from Explorer's Send to menu")),
-            2 => self.change("Changing the menu", |c| menu::add(c).map(|_| "Right-click a file in Explorer and choose Send to")),
-            _ => self.open_inbox(),
+            3 if on_menu => self.change("Changing the menu", |_| menu::remove().map(|_| "Removed from Explorer's Send to menu")),
+            3 => self.change("Changing the menu", |c| menu::add(c).map(|_| "Right-click a file in Explorer and choose Send to")),
+            _ => {
+                self.screen =
+                    Screen::Pick(Picker::new("", Want::Folder, self.inbox.ancestors().find(|p| p.is_dir()).map(Path::to_path_buf)))
+            }
+        }
+    }
+
+    fn save_to(&mut self, folder: PathBuf) {
+        let result = service::check_folder(&folder).and_then(|full| {
+            // Finds out now if Windows allows it.
+            std::fs::create_dir_all(full.join(".pcsend")).context(format!("cannot save in {}", full.display()))?;
+            send::hide(&full.join(".pcsend"));
+            let mut settings = self.config.settings()?;
+            settings.inbox = (config::downloads().ok().as_ref() != Some(&full)).then(|| full.clone());
+            self.config.save_settings(&settings)?;
+            Ok(full)
+        });
+        match result {
+            Ok(full) => {
+                self.arrivals = Some(arrivals(&full));
+                self.say(Tone::Good, format!("Files are saved to {} from now on", full.display()));
+                self.inbox = full;
+                self.screen = Screen::Settings { row: 0, busy: None };
+            }
+            Err(e) => {
+                if let Screen::Pick(p) = &mut self.screen {
+                    p.problem = Some(e.message);
+                }
+            }
         }
     }
 
@@ -469,14 +514,37 @@ impl App {
         }
     }
 
-    /// Goes on with the PC in this row, or to pairing.
+    fn send_to_phone(&mut self, to: &str, files: Vec<PathBuf>) {
+        let Some(server) = &self.server else { return };
+        match server.offer(to, &files) {
+            Ok(()) => {
+                self.files.clear();
+                self.home();
+                self.see_phones();
+                self.say(Tone::Good, format!("Sending {} to {to}. Save them there", look::plural(files.len(), "file")));
+            }
+            Err(e) => {
+                self.home();
+                self.say(Tone::Bad, e.message);
+            }
+        }
+    }
+
+    /// Goes on with the device in this row, or to pairing.
     fn choose(&mut self) {
+        if let Some(to) = self.phone(self.row).map(|p| p.name.clone()) {
+            match self.files.is_empty() {
+                true => self.screen = Screen::Pick(Picker::new(&to, Want::Files, first_folder())),
+                false => self.send_to_phone(&to, self.files.clone()),
+            }
+            return;
+        }
         let Some(to) = self.pcs.get(self.row).map(|p| p.peer.name.clone()) else {
             self.pair();
             return;
         };
         if self.files.is_empty() {
-            self.screen = Screen::Pick(Picker::new(&to, first_folder()));
+            self.screen = Screen::Pick(Picker::new(&to, Want::Anything, first_folder()));
         } else {
             self.send(to, self.files.clone());
         }
@@ -507,7 +575,7 @@ impl App {
         };
         match &mut self.screen {
             Screen::Home => {
-                self.row = step(self.row, self.pcs.len() + 1);
+                self.row = step(self.row, self.last_row() + 1);
                 match k.code {
                     KeyCode::Enter => self.choose(),
                     KeyCode::Char('p') => self.pair(),
@@ -516,6 +584,10 @@ impl App {
                     KeyCode::Char('x') | KeyCode::Delete => {
                         if let Some(p) = self.pcs.get(self.row) {
                             self.screen = Screen::Remove(p.peer.clone());
+                        } else if let Some(name) = self.phone(self.row).map(|p| p.name.clone()) {
+                            self.server.iter().for_each(|s| s.disconnect(&name));
+                            self.see_phones();
+                            self.say(Tone::Plain, format!("{name} disconnected"));
                         }
                     }
                     KeyCode::Esc if !self.files.is_empty() => self.files.clear(),
@@ -528,7 +600,7 @@ impl App {
                     let peer = peer.clone();
                     let done = self.config.remove_peer(&peer.id);
                     self.pcs.retain(|p| p.peer.id != peer.id || done.is_err());
-                    self.row = self.row.min(self.pcs.len());
+                    self.row = self.row.min(self.last_row());
                     self.home();
                     match done {
                         Ok(()) => self.say(Tone::Plain, format!("{} can no longer send to this PC", peer.name)),
@@ -540,10 +612,15 @@ impl App {
             },
             Screen::Pick(p) => match p.key(k, self.page.get()) {
                 Pick::Nothing => {}
+                Pick::Back if p.want == Want::Folder => self.screen = Screen::Settings { row: 0, busy: None },
                 Pick::Back => self.screen = Screen::Home,
                 Pick::Send(files) => {
-                    let to = p.to.clone();
-                    self.send(to, files);
+                    let (to, want) = (p.to.clone(), p.want);
+                    match want {
+                        Want::Anything => self.send(to, files),
+                        Want::Files => self.send_to_phone(&to, files),
+                        Want::Folder => files.into_iter().take(1).for_each(|f| self.save_to(f)),
+                    }
                 }
             },
             Screen::Sending(s) => {
@@ -557,7 +634,7 @@ impl App {
             Screen::Done(o, _) => match k.code {
                 KeyCode::Char('s') => {
                     let to = o.device.clone();
-                    self.screen = Screen::Pick(Picker::new(&to, first_folder()));
+                    self.screen = Screen::Pick(Picker::new(&to, Want::Anything, first_folder()));
                 }
                 KeyCode::Enter | KeyCode::Esc => self.home(),
                 KeyCode::Char('q') => self.quit = true,
@@ -598,6 +675,7 @@ impl App {
                 let row = *row;
                 match k.code {
                     KeyCode::Esc => self.screen = Screen::Home,
+                    KeyCode::Char('o') => self.open_inbox(),
                     KeyCode::Enter | KeyCode::Char(' ') if busy.is_none() => self.set(row),
                     _ => {}
                 }
@@ -702,7 +780,7 @@ mod tests {
 
     fn local(peers: Vec<Peer>, names: &[&str]) -> Msg {
         let one = |n: &&str| Arrival { name: n.to_string(), folder: false, size: 1, when: SystemTime::UNIX_EPOCH };
-        Msg::Local(Local { peers, receiving: true, arriving: false, arrivals: names.iter().map(one).collect() })
+        Msg::Local(Local { inbox: PathBuf::new(), peers, receiving: true, arriving: false, arrivals: names.iter().map(one).collect() })
     }
 
     #[test]
@@ -770,11 +848,38 @@ mod tests {
     #[test]
     fn closing_while_a_phone_sends_asks_once() {
         let (_dir, mut a) = app(&[]);
-        a.phones = vec![phone::View { name: "iPhone".into(), away: false, arrived: 0, now: Some(("a.mov".into(), 5, None)) }];
+        a.phones =
+            vec![phone::View { name: "iPhone".into(), away: false, arrived: 0, sent: 0, waiting: 0, now: Some(("a.mov".into(), 5, None)) }];
         press(&mut a, &[KeyCode::Char('q')]);
         assert!(!a.quit && a.notice.is_some());
         press(&mut a, &[KeyCode::Char('q')]);
         assert!(a.quit);
+    }
+
+    #[test]
+    fn the_folder_for_files_can_be_changed() {
+        let (dir, mut a) = app(&[]);
+        let new = dir.path().join("new");
+        std::fs::create_dir(&new).unwrap();
+        a.inbox = dir.path().into();
+        press(&mut a, &[KeyCode::Char('s'), KeyCode::Enter, KeyCode::Down, KeyCode::Enter]);
+        assert!(matches!(&a.screen, Screen::Pick(p) if p.dir.as_ref() == Some(&new)));
+        press(&mut a, &[KeyCode::Enter]);
+        assert!(matches!(a.screen, Screen::Settings { .. }));
+        assert_eq!((a.config.inbox().unwrap(), &a.inbox), (new.clone(), &new));
+        // Going back changes nothing.
+        press(&mut a, &[KeyCode::Enter, KeyCode::Esc]);
+        assert!(matches!(a.screen, Screen::Settings { .. }) && a.inbox == new);
+    }
+
+    #[test]
+    fn phones_are_in_the_list() {
+        let (_dir, mut a) = app(&[]);
+        a.phones = vec![phone::View { name: "iPhone".into(), away: false, arrived: 0, sent: 0, waiting: 0, now: None }];
+        press(&mut a, &[KeyCode::Down, KeyCode::Enter]);
+        assert!(matches!(&a.screen, Screen::Pick(p) if p.to == "iPhone" && p.want == Want::Files));
+        press(&mut a, &[KeyCode::Esc, KeyCode::Down, KeyCode::Down]);
+        assert_eq!(a.row, 0);
     }
 
     #[test]
@@ -794,6 +899,7 @@ mod tests {
     fn arrivals_and_pairings_are_noticed() {
         let (_dir, mut a) = app(&[]);
         let peers = a.config.peers().unwrap();
+        a.inbox = PathBuf::new();
         // What was there when the app opened is not news.
         a.message(local(peers.clone(), &["old.txt"]));
         assert!(a.notice.is_none());

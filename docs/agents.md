@@ -4,7 +4,7 @@ Add `--json` to any command to get one JSON object on standard output:
 
 ```console
 > pcsend send report.pdf --to laptop --json
-{"ok":true,"device":"laptop","via":"lan","saved":[{"name":"report.pdf","path":"C:\\Users\\you\\Downloads\\pcsend\\report.pdf","already_there":false}],"skipped":[],"files":1,...}
+{"ok":true,"device":"laptop","via":"lan","saved":[{"name":"report.pdf","path":"C:\\Users\\you\\Downloads\\report.pdf","already_there":false}],"skipped":[],"files":1,...}
 
 > pcsend send report.pdf --to laptop --json
 {"error":"device_offline","message":"laptop did not answer...","ok":false,"retryable":true}

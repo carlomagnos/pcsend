@@ -102,7 +102,7 @@ struct PairArgs {
 
 #[derive(Args)]
 struct ReceiveArgs {
-    /// Folder for files that others send. Normally Downloads\\pcsend
+    /// Folder for files that others send. Normally Downloads
     #[arg(long, value_name = "FOLDER")]
     inbox: Option<PathBuf>,
     /// Port to listen on

@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, mpsc};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// One file or folder, as it was named on the command line.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -728,13 +728,39 @@ pub fn place(inbox: &Path, ready: &Path, name: &str, folder: bool) -> Result<Pat
             continue;
         }
         match move_new(ready, &to) {
-            Ok(()) => return Ok(to),
+            Ok(()) => {
+                remember(inbox, &to);
+                return Ok(to);
+            }
             // Something took the name just now.
             Err(_) if std::fs::symlink_metadata(&to).is_ok() => continue,
             Err(e) => return Err(e).context(FAILED),
         }
     }
     unreachable!("every number is tried")
+}
+
+/// Notes what arrived, because the folder can have other files too. Only the app's list uses it.
+fn remember(inbox: &Path, item: &Path) {
+    use std::io::Write;
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis();
+    let Some(name) = item.file_name().and_then(|n| n.to_str()) else { return };
+    let list = std::fs::File::options().create(true).append(true).open(inbox.join(".pcsend").join("arrived"));
+    let _ = list.and_then(|mut f| f.write_all(format!("{now} {name}\n").as_bytes()));
+}
+
+/// The newest things that arrived and are still there, with the time they did.
+pub fn arrived(inbox: &Path) -> Vec<(String, SystemTime, std::fs::Metadata)> {
+    let list = std::fs::read(inbox.join(".pcsend").join("arrived")).unwrap_or_default();
+    let list = String::from_utf8_lossy(&list);
+    let mut seen = HashSet::new();
+    let one = |line: &str| {
+        let (time, name) = line.split_once(' ')?;
+        let when = UNIX_EPOCH + Duration::from_millis(time.parse().ok()?);
+        let there = paths::check_name(name).is_ok() && seen.insert(name.to_string());
+        Some((name.to_string(), when, there.then(|| std::fs::symlink_metadata(inbox.join(name)).ok())??))
+    };
+    list.lines().rev().take(200).filter_map(one).collect()
 }
 
 pub fn hide(path: &Path) {

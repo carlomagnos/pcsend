@@ -12,7 +12,17 @@ pub struct Entry {
     pub modified: Option<SystemTime>,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub enum Want {
+    Anything,
+    /// Phones cannot take folders.
+    Files,
+    /// One folder, to save in.
+    Folder,
+}
+
 pub struct Picker {
+    pub want: Want,
     pub to: String,
     /// Nothing means the list of drives.
     pub dir: Option<PathBuf>,
@@ -28,6 +38,10 @@ pub struct Picker {
     /// Characters since the last pause. A drop types many at once.
     burst: usize,
 }
+
+pub const HERE: &str = "Save in this folder";
+
+const NO_FOLDERS: &str = "Phones cannot take folders. Open it and choose the files";
 
 pub enum Pick {
     Nothing,
@@ -85,8 +99,9 @@ fn read(dir: Option<&Path>) -> std::io::Result<Vec<Entry>> {
 }
 
 impl Picker {
-    pub fn new(to: &str, dir: Option<PathBuf>) -> Picker {
+    pub fn new(to: &str, want: Want, dir: Option<PathBuf>) -> Picker {
         let mut p = Picker {
+            want,
             to: to.into(),
             dir: None,
             all: vec![],
@@ -116,7 +131,12 @@ impl Picker {
 
     fn open(&mut self, dir: Option<PathBuf>) {
         match read(dir.as_deref()) {
-            Ok(all) => {
+            Ok(mut all) => {
+                if self.want == Want::Folder {
+                    all.retain(|e| e.folder);
+                    // The first row is the folder itself.
+                    all.extend(dir.clone().map(|path| Entry { name: HERE.into(), path, folder: true, size: 0, modified: None }));
+                }
                 (self.all, self.dir, self.problem) = (all, dir, None);
                 self.text.clear();
                 self.row = 0;
@@ -138,7 +158,7 @@ impl Picker {
         let newest = self.newest;
         self.all.sort_by_cached_key(|e| {
             let time = std::cmp::Reverse(e.modified.filter(|_| newest));
-            (!newest && !e.folder, time, e.name.to_lowercase())
+            (e.name != HERE, !newest && !e.folder, time, e.name.to_lowercase())
         });
         let wanted = self.text.to_lowercase();
         let words: Vec<&str> = if is_path(&self.text) { vec![] } else { wanted.split_whitespace().collect() };
@@ -157,6 +177,12 @@ impl Picker {
     }
 
     fn add(&mut self, list: Vec<PathBuf>) {
+        if self.want == Want::Files && list.iter().any(|p| p.is_dir()) {
+            self.text.clear();
+            self.arrange();
+            self.problem = Some(NO_FOLDERS.into());
+            return;
+        }
         for p in list {
             if !self.chosen.contains(&p) {
                 self.chosen.push(p);
@@ -169,6 +195,7 @@ impl Picker {
     /// Called when no key came for a moment. Dropped files are added without pressing Enter.
     pub fn pause(&mut self) {
         if std::mem::take(&mut self.burst) > 3
+            && self.want != Want::Folder
             && is_path(&self.text)
             && let Some(list) = paths(&self.text)
         {
@@ -214,8 +241,9 @@ impl Picker {
             }
             KeyCode::Esc if !self.chosen.is_empty() => self.chosen.clear(),
             KeyCode::Esc => return Pick::Back,
-            KeyCode::Char('a') if control && self.dir.is_some() => {
-                let all: Vec<PathBuf> = self.entries().map(|e| e.path.clone()).collect();
+            KeyCode::Char('a') if control && self.dir.is_some() && self.want != Want::Folder => {
+                let files = self.want == Want::Files;
+                let all: Vec<PathBuf> = self.entries().filter(|e| !files || !e.folder).map(|e| e.path.clone()).collect();
                 if all.iter().all(|p| self.chosen.contains(p)) {
                     self.chosen.retain(|p| !all.contains(p));
                 } else {
@@ -227,7 +255,10 @@ impl Picker {
                 }
             }
             KeyCode::Char(_) if control => {}
-            KeyCode::Char(' ') if !is_path(&self.text) => {
+            KeyCode::Char(' ') if !is_path(&self.text) && self.want == Want::Files && self.current().is_some_and(|e| e.folder) => {
+                self.problem = Some(NO_FOLDERS.into());
+            }
+            KeyCode::Char(' ') if !is_path(&self.text) && self.want != Want::Folder => {
                 // A whole drive cannot be sent.
                 if let Some(path) = self.current().map(|e| e.path.clone()).filter(|_| self.dir.is_some()) {
                     match self.chosen.iter().position(|p| *p == path) {
@@ -237,10 +268,18 @@ impl Picker {
                     self.row = (self.row + 1).min(last);
                 }
             }
+            // Nothing to select, and a filter does not start with a space.
+            KeyCode::Char(' ') if self.text.is_empty() => {}
             KeyCode::Char(c) => {
                 self.text.push(c);
                 self.burst += 1;
                 self.typed();
+            }
+            KeyCode::Enter if self.want == Want::Folder && is_path(&self.text) => {
+                match Some(PathBuf::from(self.text.trim().trim_matches('"'))).filter(|p| p.is_dir()) {
+                    Some(dir) => self.open(Some(dir)),
+                    None => self.problem = Some("There is no folder at that path".into()),
+                }
             }
             KeyCode::Enter if is_path(&self.text) => match paths(&self.text) {
                 Some(list) => self.add(list),
@@ -249,10 +288,12 @@ impl Picker {
             KeyCode::Enter if !self.chosen.is_empty() => return Pick::Send(self.chosen.clone()),
             KeyCode::Enter => {
                 return match self.current() {
-                    Some(e) if self.dir.is_some() => Pick::Send(vec![e.path.clone()]),
+                    Some(e) if self.dir.is_some() && (self.want == Want::Anything || !e.folder || e.name == HERE) => {
+                        Pick::Send(vec![e.path.clone()])
+                    }
                     Some(e) => {
-                        let drive = e.path.clone();
-                        self.open(Some(drive));
+                        let dir = e.path.clone();
+                        self.open(Some(dir));
                         Pick::Nothing
                     }
                     None => Pick::Nothing,
@@ -292,7 +333,7 @@ mod tests {
     #[test]
     fn browse_filter_and_choose() {
         let dir = folder();
-        let mut p = Picker::new("laptop", Some(dir.path().into()));
+        let mut p = Picker::new("laptop", Want::Anything, Some(dir.path().into()));
         assert_eq!(names(&p), ["videos", "A photo.jpg", "b.txt"]);
         press(&mut p, KeyCode::Right);
         assert_eq!(names(&p), ["old", "clip.mp4"]);
@@ -316,7 +357,7 @@ mod tests {
     #[test]
     fn enter_sends_what_is_selected() {
         let dir = folder();
-        let mut p = Picker::new("laptop", Some(dir.path().into()));
+        let mut p = Picker::new("laptop", Want::Anything, Some(dir.path().into()));
         assert!(matches!(press(&mut p, KeyCode::Enter), Pick::Send(l) if l == [dir.path().join("videos")]));
         write(&mut p, "nothing like this");
         assert!(matches!(press(&mut p, KeyCode::Enter), Pick::Nothing));
@@ -325,7 +366,7 @@ mod tests {
     #[test]
     fn dropped_files_are_added() {
         let dir = folder();
-        let mut p = Picker::new("laptop", None);
+        let mut p = Picker::new("laptop", Want::Anything, None);
         let (a, b) = (dir.path().join("A photo.jpg"), dir.path().join("b.txt"));
         write(&mut p, &format!("\"{}\" {}", a.display(), b.display()));
         p.pause();
@@ -339,11 +380,44 @@ mod tests {
 
     #[test]
     fn a_whole_drive_is_opened_instead_of_sent() {
-        let mut p = Picker::new("laptop", None);
+        let mut p = Picker::new("laptop", Want::Anything, None);
         press(&mut p, KeyCode::Char(' '));
         assert!(p.chosen.is_empty() && paths("C:\\").is_none());
         assert!(matches!(press(&mut p, KeyCode::Enter), Pick::Nothing) && p.dir.is_some());
         press(&mut p, KeyCode::Left);
         assert!(p.dir.is_none());
+    }
+
+    #[test]
+    fn choosing_a_folder_to_save_in() {
+        let dir = folder();
+        let mut p = Picker::new("", Want::Folder, Some(dir.path().into()));
+        assert_eq!(names(&p), [HERE, "videos"]);
+        press(&mut p, KeyCode::Down);
+        assert!(matches!(press(&mut p, KeyCode::Char(' ')), Pick::Nothing) && p.chosen.is_empty());
+        assert!(matches!(press(&mut p, KeyCode::Enter), Pick::Nothing));
+        assert_eq!(names(&p), [HERE, "old"]);
+        assert!(matches!(press(&mut p, KeyCode::Enter), Pick::Send(l) if l == [dir.path().join("videos")]));
+        write(&mut p, &dir.path().join("videos").join("old").display().to_string());
+        p.pause();
+        press(&mut p, KeyCode::Enter);
+        assert_eq!(p.dir, Some(dir.path().join("videos").join("old")));
+    }
+
+    #[test]
+    fn phones_take_files_only() {
+        let dir = folder();
+        let mut p = Picker::new("iPhone", Want::Files, Some(dir.path().into()));
+        press(&mut p, KeyCode::Char(' '));
+        assert!(p.chosen.is_empty() && p.problem.is_some());
+        p.key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL), 10);
+        assert_eq!(p.chosen.len(), 2);
+        p.chosen.clear();
+        // Enter opens a folder.
+        assert!(matches!(press(&mut p, KeyCode::Enter), Pick::Nothing));
+        assert_eq!(names(&p), ["old", "clip.mp4"]);
+        write(&mut p, &dir.path().join("videos").display().to_string());
+        p.pause();
+        assert!(p.chosen.is_empty() && p.problem.is_some());
     }
 }
