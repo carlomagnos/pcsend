@@ -90,7 +90,7 @@ pub struct Sending {
 pub struct Pairing {
     pub code: Option<String>,
     pub left: Duration,
-    /// Address of the page for phones, and the same as a QR code.
+    /// Address of the page for phones, and a QR code with both the address and the code.
     pub link: Option<String>,
     pub qr: Vec<String>,
     /// What was typed here.
@@ -319,6 +319,7 @@ impl App {
                     self.new_code();
                 } else if let Screen::Pair(p) = &mut self.screen {
                     (p.code, p.problem) = (None, Some(e.message));
+                    p.qr.clear();
                     if let Some(s) = &self.server {
                         s.set_code(None);
                     }
@@ -403,7 +404,7 @@ impl App {
             }
         }
         if let Some(s) = &self.server {
-            (p.link, p.qr) = (Some(s.link.clone()), phone::qr(&s.link));
+            p.link = Some(s.link.clone());
         }
         self.screen = Screen::Pair(p);
         self.new_code();
@@ -418,6 +419,7 @@ impl App {
         (p.code, p.left, p.busy) = (Some(code.digits.clone()), Duration::from_secs(120), false);
         if let Some(s) = &self.server {
             s.set_code(Some(code.clone()));
+            p.qr = phone::qr(&s.link, &code.digits);
         }
         self.spawn(move |config, tx| {
             let mut last = u64::MAX;

@@ -10,7 +10,7 @@ Sent 1 file (2.5 MB) to laptop over lan in 0.1 s.
 
 - **No clicking accept.** Files go straight to the other PC's inbox. Nothing there is ever replaced.
 - **Fast.** Files that are already there are not sent again. If a large file changed, only the changed parts are sent.
-- **No app on the phone.** Scan a QR code, type the code from the PC, and choose photos or files.
+- **No app on the phone.** Scan a QR code and choose photos or files.
 - **Private.** Everything you send is encrypted, and only phones and PCs you paired can send.
 - **Reliable.** Every file is checked on arrival, and interrupted transfers continue where they stopped.
 - **An app in your terminal.** Run `pcsend` to pair, choose files and watch progress without typing commands.
@@ -45,7 +45,7 @@ Everything can also be done with commands, as shown below.
 ## Phones
 
 1. In the app, press `p`. It shows a code, a QR code and a link.
-2. On the phone, scan the QR code or open the link, and type the code.
+2. On the phone, scan the QR code to connect. Or open the link and type the code.
 3. Choose photos, videos or files. They arrive in `Downloads` on the PC.
 
 To send **to** the phone, choose it in the app, then the files. They appear on the page, each with a **Save** button. Very large files may not fit in the memory of the phone's browser.
@@ -101,7 +101,7 @@ pcsend pair --remove laptop      # stop trusting a PC
 ## Security
 
 - Each PC has its own key, stored with Windows DPAPI. Both sides must present a key saved during pairing, over TLS 1.3.
-- The pairing code works once, for 2 minutes and 3 attempts. It is never sent, and SPAKE2 keeps it from being guessed offline.
+- The pairing code works once, for 2 minutes and 3 attempts. It is never sent, and SPAKE2 keeps it from being guessed offline. The QR code contains it, so only show that screen to people who may connect.
 - Only local network and Tailscale addresses can connect.
 - The phone page opens without HTTPS, because a browser would warn about a certificate your PC made itself. The page encrypts everything it sends with a key that both sides make from the code. Someone who can change traffic on your Wi-Fi could still replace the page itself, so use Tailscale on networks you do not trust.
 - A paired phone or PC can add files to your inbox, so only pair devices you control. It cannot write anywhere else, or change files that are already there.

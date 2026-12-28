@@ -495,9 +495,12 @@ impl Server {
     }
 }
 
-/// The link as a QR code. Each character is two dots, one above the other.
-pub fn qr(link: &str) -> Vec<String> {
-    let Ok(code) = qrcode::QrCode::with_error_correction_level(format!("http://{link}"), qrcode::EcLevel::L) else { return vec![] };
+/// The link and the pairing code as a QR code. Each character is two dots, one above the other.
+/// Browsers never send what is after `#`, so the code stays on the phone, and the page enters it.
+pub fn qr(link: &str, digits: &str) -> Vec<String> {
+    // Capital letters take less room, which keeps it small enough for a normal window.
+    let url = format!("HTTP://{link}/#{digits}");
+    let Ok(code) = qrcode::QrCode::with_error_correction_level(url, qrcode::EcLevel::L) else { return vec![] };
     let (w, dots) = (code.width() as i32, code.to_colors());
     let dark = |x: i32, y: i32| (0..w).contains(&x) && (0..w).contains(&y) && dots[(y * w + x) as usize] == qrcode::Color::Dark;
     let dot = |x, y| match (dark(x, y), dark(x, y + 1)) {
@@ -717,7 +720,7 @@ mod tests {
 
     #[test]
     fn the_qr_code_is_square() {
-        let q = qr("192.168.100.100:47812");
+        let q = qr("192.168.100.100:47812", "482913");
         assert!(q.len() == 15 && q.iter().all(|l| l.chars().count() == 29), "{} x {}", q[0].chars().count(), q.len());
     }
 }

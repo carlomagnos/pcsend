@@ -489,8 +489,12 @@ fn pair(app: &App, p: &Pairing, width: usize, room: usize) -> (Lines, Keys) {
         t.extend([Line::styled(format!("New code in {}:{:02}", secs / 60, secs % 60), DIM), Line::default()]);
     }
     if let Some(link) = &p.link {
-        let how = if with_qr { "Scan the QR code, or open" } else { "Open this, then enter the code" };
-        t.push(vec!["Phone  ".bold(), how.into()].into());
+        if with_qr {
+            t.push(vec!["Phone  ".bold(), "Scan the QR code to connect".into()].into());
+            t.push("       Or type the code at".into());
+        } else {
+            t.push(vec!["Phone  ".bold(), "Open this, then enter the code".into()].into());
+        }
         t.extend([vec!["       ".into(), link.clone().fg(ACCENT)].into(), Line::default()]);
         t.push(vec!["PC     ".bold(), "Open pcsend, press ".into(), "p".bold(), ", type the code".into()].into());
         t.push(Line::default());
@@ -650,7 +654,7 @@ mod tests {
             Screen::Pair(Pairing {
                 code: Some("482913".into()),
                 left: Duration::from_secs(107),
-                qr: crate::phone::qr(&link),
+                qr: crate::phone::qr(&link, "482913"),
                 link: Some(link),
                 typed: typed.into(),
                 address: address.into(),
@@ -769,7 +773,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut a = app(dir.path());
         let link = "192.168.100.100:47812".to_string();
-        let qr = crate::phone::qr(&link);
+        let qr = crate::phone::qr(&link, "482913");
         a.screen = Screen::Pair(Pairing { code: Some("482913".into()), qr: qr.clone(), link: Some(link), ..Default::default() });
         let shown = text(&a, 80, 24);
         assert!(qr.iter().all(|l| shown.contains(l.trim_end())), "{shown}");

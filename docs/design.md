@@ -17,6 +17,7 @@ TCP with TLS 1.3 was chosen over QUIC because it uses less CPU on a fast LAN.
 `src/phone.rs` serves one page over plain HTTP on port 47812, from the first time the Pair screen opens until pcsend closes. The page is in `phone/`.
 
 - The page and the PC run SPAKE2 with the code, then encrypt each message with ChaCha20-Poly1305. `phone/src` has this once, in Rust, and the page uses it as WebAssembly, because browsers offer no cryptography to pages without HTTPS. `phone/page.wasm` is built with `phone/build.ps1` and committed, so installing needs no extra tools.
+- The QR code is `HTTP://<address>/#<code>`. Browsers never send the part after `#`, and the page removes it from the address and pairs with it. Someone who opens the link by hand types the code.
 - PCs and phones share one code object, so there are 3 tries in total and one use.
 - Keys are only in memory. Closing pcsend disconnects every phone.
 - Files travel in 2 MiB pieces, 3 at a time. A lost request is encrypted again and repeated, and repeating a message changes nothing. Files are written to `<inbox>\.pcsend\phone`, then moved into the inbox under the first free name.

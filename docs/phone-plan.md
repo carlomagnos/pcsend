@@ -21,7 +21,7 @@ One **Pair** screen for everything:
   Esc back
 ```
 
-1. **Scanning the QR code or opening the link** only opens the page, which asks for the code. The screen on the PC stays, so the code can be read.
+1. **Scanning the QR code** connects the phone, because it contains the code. **Opening the link** by hand opens the page, which asks for the code.
 2. **Entering the code**, on a phone or another PC, pairs them. The screen closes, and the device appears under **Connected**.
 3. **Closing pcsend** on either side ends the pairing. The next time, pair again.
 
@@ -57,7 +57,7 @@ Today PCs pair once, and a background program receives even when the app is clos
 
 ## Security of the first version
 
-- Every device needs the 6-digit code. The QR code only holds the address, so a photo of it is not enough to connect.
+- Every device needs the 6-digit code. The QR code contains it, so a photo of the screen is enough to connect, but only once and only for 2 minutes.
 - The code works once, for 2 minutes and 3 tries. SPAKE2 turns it into a strong key, on the page too, so someone listening on the Wi-Fi cannot work it out.
 - The page encrypts and signs every piece with that key. A listener cannot read files, and cannot send any.
 - **What it does not stop:** someone on the same network who actively changes traffic could serve a fake page to a phone. So phones are for networks you trust. If the phone has Tailscale, the QR code can use that address instead, which closes this gap. PCs do not have it.
@@ -71,7 +71,7 @@ Today PCs pair once, and a background program receives even when the app is clos
 - It uses its own port, 47812. The existing firewall rule covers it, because the rule allows the program and not a port.
 - The page is one small file inside `pcsend.exe`. It loads nothing from the internet.
 - Files travel in pieces, so a dropped connection continues while the page stays open. A piece counts only after its signature is checked.
-- A new code appears when one expires or is used. The QR code and link stay the same.
+- A new code appears when one expires or is used. The QR code changes with it, and the link stays the same.
 - Commands talk to the open app, which holds the keys. Only programs of the same Windows user can do that.
 - The page's encryption is the same Rust code as the PC's, compiled to WebAssembly, so there is only one version to get right.
 - Not included: remembering devices after pcsend closes, sending folders, and an installable phone app.

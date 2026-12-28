@@ -103,12 +103,25 @@ function show(pairing) {
   if (pairing) { $("code").value = ""; $("code").disabled = false; drawCode(""); $("code").focus(); } else $("title").focus();
 }
 
-$("code").addEventListener("input", async (e) => {
-  const box = e.target, code = box.value = box.value.replace(/\D/g, "").slice(0, 6);
+$("code").addEventListener("input", (e) => {
+  const code = e.target.value = e.target.value.replace(/\D/g, "").slice(0, 6);
   drawCode(code);
   if (code) hint("");
-  if (code.length !== 6) return;
-  box.disabled = true;
+  if (code.length === 6) connect(code);
+});
+
+/** The QR code has the pairing code after the #, which browsers never send. It works once, so it does not stay in the address. */
+function scanned() {
+  const code = /^#(\d{6})$/.exec(location.hash)?.[1];
+  if (!code) return;
+  history.replaceState(null, "", "/");
+  if (session || $("code").disabled) return;
+  drawCode(code);
+  connect(code);
+}
+
+async function connect(code) {
+  $("code").disabled = true;
   $("digits").classList.add("working");
   hint("Connecting…");
   try {
@@ -121,7 +134,7 @@ $("code").addEventListener("input", async (e) => {
     hint(e instanceof Refused ? e.message : "Cannot reach the PC. Is pcsend open, and is this phone on the same network?", true);
   }
   $("digits").classList.remove("working");
-});
+}
 
 // ---- Files
 
@@ -420,4 +433,6 @@ addEventListener("touchstart", () => {}, { passive: true });
 
 status();
 show(true);
+scanned();
+addEventListener("hashchange", scanned);
 listen();
