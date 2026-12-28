@@ -1,10 +1,10 @@
-//! Settings, this PC's identity and the list of paired PCs.
+//! Settings, and this PC's key and paired PCs, which are only in memory.
 
 use crate::error::{Context, Error, Kind, Result, err};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU16, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 pub const DEFAULT_PORT: u16 = 47810;
 
@@ -33,18 +33,18 @@ pub struct Identity {
 }
 
 /// What is forgotten when pcsend closes.
-pub struct Live {
-    identity: Identity,
+#[derive(Default)]
+struct Live {
+    identity: OnceLock<Identity>,
     peers: Mutex<Vec<Peer>>,
-    /// Where this PC receives. Another program can have the usual port.
+    /// Where this PC receives, once it does. Another program can have the usual port.
     port: AtomicU16,
 }
 
 #[derive(Clone)]
 pub struct Config {
     pub home: PathBuf,
-    /// Without it, the key and the paired PCs are on disk, as in older versions.
-    pub live: Option<Arc<Live>>,
+    live: Arc<Live>,
 }
 
 fn new_identity() -> Result<Identity> {
@@ -87,19 +87,11 @@ impl Config {
     }
 
     pub fn at(home: PathBuf) -> Config {
-        Config { home, live: None }
-    }
-
-    /// The same settings, with a new key and no paired PCs, only in memory.
-    pub fn temporary(&self) -> Result<Config> {
-        let live = Live { identity: new_identity()?, peers: Mutex::default(), port: AtomicU16::new(self.port()?) };
-        Ok(Config { home: self.home.clone(), live: Some(live.into()) })
+        Config { home, live: Arc::default() }
     }
 
     pub fn receives_on(&self, port: u16) {
-        if let Some(l) = &self.live {
-            l.port.store(port, Ordering::SeqCst);
-        }
+        self.live.port.store(port, Ordering::SeqCst);
     }
 
     fn load<T: DeserializeOwned + Default>(&self, file: &str) -> Result<T> {
@@ -141,98 +133,64 @@ impl Config {
     }
 
     pub fn port(&self) -> Result<u16> {
-        if let Some(l) = &self.live {
-            return Ok(l.port.load(Ordering::SeqCst));
+        match self.live.port.load(Ordering::SeqCst) {
+            0 => Ok(self.settings()?.port.unwrap_or(DEFAULT_PORT)),
+            port => Ok(port),
         }
-        Ok(self.settings()?.port.unwrap_or(DEFAULT_PORT))
     }
 
-    pub fn peers(&self) -> Result<Vec<Peer>> {
-        if let Some(l) = &self.live {
-            return Ok(l.peers.lock().unwrap().clone());
-        }
-        self.load("peers.json")
+    pub fn peers(&self) -> Vec<Peer> {
+        self.live.peers.lock().unwrap().clone()
     }
 
-    /// Changes the list as one step. Otherwise two programs could undo each
-    /// other's change, and bring back a PC that was just removed.
-    fn change_peers<T>(&self, change: impl FnOnce(&mut Vec<Peer>) -> T) -> Result<T> {
-        if let Some(l) = &self.live {
-            return Ok(change(&mut l.peers.lock().unwrap()));
+    pub fn add_peer(&self, mut peer: Peer) -> Peer {
+        let mut peers = self.live.peers.lock().unwrap();
+        // A PC that closed without saying so comes back with another key.
+        let back = |p: &Peer| p.name == peer.name && ips(p).iter().any(|ip| ips(&peer).contains(ip));
+        peers.retain(|p| p.id != peer.id && !back(p));
+        let base = peer.name.clone();
+        let mut n = 2;
+        while peers.iter().any(|p| p.name == peer.name) {
+            peer.name = format!("{base}-{n}");
+            n += 1;
         }
-        let lock = std::fs::File::options().create(true).truncate(false).write(true).open(self.home.join("peers.lock"));
-        let lock = lock.context("cannot lock the list of PCs")?;
-        lock.lock().context("cannot lock the list of PCs")?;
-        let old = self.peers()?;
-        let mut new = old.clone();
-        let result = change(&mut new);
-        if new != old {
-            self.save("peers.json", &new)?;
-        }
-        Ok(result)
+        peers.push(peer.clone());
+        peer
     }
 
-    pub fn add_peer(&self, mut peer: Peer) -> Result<Peer> {
-        self.change_peers(|peers| {
-            // A PC that closed without saying so comes back with another key.
-            let back = |p: &Peer| self.live.is_some() && p.name == peer.name && ips(p).iter().any(|ip| ips(&peer).contains(ip));
-            peers.retain(|p| p.id != peer.id && !back(p));
-            let base = peer.name.clone();
-            let mut n = 2;
-            while peers.iter().any(|p| p.name == peer.name) {
-                peer.name = format!("{base}-{n}");
-                n += 1;
-            }
-            peers.push(peer.clone());
-            peer
-        })
-    }
-
-    pub fn remove_peer(&self, id: &str) -> Result<()> {
-        self.change_peers(|peers| peers.retain(|p| p.id != id))
+    pub fn remove_peer(&self, id: &str) {
+        self.live.peers.lock().unwrap().retain(|p| p.id != id);
     }
 
     pub fn find_peer(&self, wanted: &str) -> Result<Peer> {
-        let peers = self.peers()?;
+        let peers = self.peers();
         let lower = wanted.to_lowercase();
         match peers.iter().find(|p| p.name.to_lowercase() == lower || p.id == lower) {
             Some(p) => Ok(p.clone()),
             None => {
                 let names: Vec<_> = peers.iter().map(|p| p.name.as_str()).collect();
                 let known = if names.is_empty() { "none".into() } else { names.join(", ") };
-                err(Kind::NotPaired, format!("{wanted:?} is not paired. Paired PCs: {known}"))
+                err(Kind::NotPaired, format!("{wanted:?} is not connected. Connected PCs: {known}. To pair, press p in pcsend on both"))
             }
         }
     }
 
     /// Moves an address that worked to the front.
-    pub fn remember_address(&self, id: &str, address: &str) -> Result<()> {
-        if self.peers()?.iter().any(|p| p.id == id && p.addresses.first().map(String::as_str) == Some(address)) {
-            return Ok(());
+    pub fn remember_address(&self, id: &str, address: &str) {
+        if let Some(p) = self.live.peers.lock().unwrap().iter_mut().find(|p| p.id == id) {
+            p.addresses.retain(|a| a != address);
+            p.addresses.insert(0, address.into());
+            p.addresses.truncate(8);
         }
-        self.change_peers(|peers| {
-            if let Some(p) = peers.iter_mut().find(|p| p.id == id) {
-                p.addresses.retain(|a| a != address);
-                p.addresses.insert(0, address.into());
-                p.addresses.truncate(8);
-            }
-        })
     }
 
-    /// Loads this PC's key, creating it on first use.
+    /// This PC's key, made when it is first needed.
     pub fn identity(&self) -> Result<Identity> {
-        if let Some(l) = &self.live {
-            return Ok(l.identity.clone());
+        if let Some(id) = self.live.identity.get() {
+            return Ok(id.clone());
         }
-        let (cert_path, key_path) = (self.home.join("cert.der"), self.home.join("key.dpapi"));
-        if !key_path.exists() {
-            let new = new_identity()?;
-            write_atomic(&cert_path, &new.cert)?;
-            write_atomic(&key_path, &dpapi(&new.key, true)?)?;
-        }
-        let cert = std::fs::read(&cert_path).context("cannot read this PC's certificate")?;
-        let key = dpapi(&std::fs::read(&key_path).context("cannot read this PC's key")?, false)?;
-        Ok(Identity { fingerprint: fingerprint(&cert), cert, key })
+        let new = new_identity()?;
+        Ok(self.live.identity.get_or_init(|| new).clone())
     }
 }
 
@@ -255,56 +213,8 @@ pub fn downloads() -> Result<PathBuf> {
     found.ok_or_else(|| Error::new(Kind::Setup, "Windows does not say where Downloads is. Choose a folder in settings"))
 }
 
-/// Encrypts or decrypts with a key only the current Windows user has.
-fn dpapi(data: &[u8], protect: bool) -> Result<Vec<u8>> {
-    use std::ptr::{null, null_mut};
-    use windows_sys::Win32::Foundation::LocalFree;
-    use windows_sys::Win32::Security::Cryptography::*;
-    let input = CRYPT_INTEGER_BLOB { cbData: data.len() as u32, pbData: data.as_ptr() as *mut u8 };
-    let mut out = CRYPT_INTEGER_BLOB { cbData: 0, pbData: null_mut() };
-    // SAFETY: both blobs outlive the call; Windows allocates `out`, which is copied and then freed.
-    unsafe {
-        let ok = if protect {
-            CryptProtectData(&input, null(), null(), null(), null(), CRYPTPROTECT_UI_FORBIDDEN, &mut out)
-        } else {
-            CryptUnprotectData(&input, null_mut(), null(), null(), null(), CRYPTPROTECT_UI_FORBIDDEN, &mut out)
-        };
-        if ok == 0 {
-            let e = std::io::Error::last_os_error();
-            return err(Kind::Setup, format!("Windows could not protect or read this PC's key: {e}"));
-        }
-        let result = std::slice::from_raw_parts(out.pbData, out.cbData as usize).to_vec();
-        LocalFree(out.pbData as _);
-        Ok(result)
-    }
-}
-
 pub fn random_hex(bytes: usize) -> String {
     let mut buf = vec![0u8; bytes];
     getrandom::fill(&mut buf).expect("Windows random generator failed");
     buf.iter().map(|b| format!("{b:02x}")).collect()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn changes_to_the_list_of_pcs_are_not_lost() {
-        let dir = tempfile::tempdir().unwrap();
-        let config = Config::at(dir.path().into());
-        let peer = |n: usize| Peer { id: format!("id{n}"), name: "pc".into(), fingerprint: String::new(), addresses: vec![] };
-        config.add_peer(peer(99)).unwrap();
-        std::thread::scope(|s| {
-            for n in 0..8 {
-                let config = &config;
-                s.spawn(move || config.add_peer(peer(n)).unwrap());
-                s.spawn(move || config.remember_address("id99", &format!("10.0.0.{n}:1")).unwrap());
-            }
-            s.spawn(|| config.remove_peer("id99").unwrap());
-        });
-        let mut ids: Vec<String> = config.peers().unwrap().into_iter().map(|p| p.id).collect();
-        ids.sort();
-        assert_eq!(ids, (0..8).map(|n| format!("id{n}")).collect::<Vec<_>>());
-    }
 }

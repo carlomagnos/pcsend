@@ -470,7 +470,7 @@ pub fn dial(config: &Config, id: &Identity, peer: &Peer, address: Option<&str>) 
     };
     match hit {
         Some((addr, conn)) => {
-            config.remember_address(&peer.id, &addr.to_string())?;
+            config.remember_address(&peer.id, &addr.to_string());
             Ok((conn, via(addr.ip())))
         }
         None => match problem {
@@ -485,7 +485,7 @@ pub fn dial(config: &Config, id: &Identity, peer: &Peer, address: Option<&str>) 
 /// Every paired PC, and how it is reached if it is online.
 pub fn devices(config: &Config) -> Result<Vec<(Peer, Option<String>)>> {
     let id = config.identity()?;
-    let peers = config.peers()?;
+    let peers = config.peers();
     let online: Vec<Option<String>> = std::thread::scope(|s| {
         let jobs: Vec<_> = peers.iter().map(|p| s.spawn(|| dial(config, &id, p, None).ok().map(|(_, via)| via.to_string()))).collect();
         jobs.into_iter().map(|j| j.join().unwrap_or(None)).collect()

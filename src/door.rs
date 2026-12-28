@@ -37,8 +37,11 @@ pub enum Call {
         address: Option<String>,
         secrets: bool,
     },
-    Devices,
+    /// With true, also looks which ones are online.
+    Devices(bool),
     Remove(String),
+    /// Chooses files in the app, and shows it.
+    Open(Vec<PathBuf>),
     /// Shows a code until another PC enters it.
     Host,
     Join {
@@ -58,6 +61,7 @@ pub enum Answer {
     /// Each PC, and how it is reached if it is online.
     Devices(Vec<(Peer, Option<String>)>),
     Peer(Peer),
+    Opened,
     Failed(Error),
 }
 
@@ -138,6 +142,9 @@ fn create(name: &str, rules: &[u16]) -> Result<File> {
     }
 }
 
+/// What happens with files that were chosen in Explorer.
+pub type OnFiles = dyn Fn(Vec<PathBuf>) -> Result<()> + Send + Sync;
+
 /// Answers commands until pcsend closes. Only one can be open.
 pub struct Door {
     _lock: File,
@@ -145,7 +152,7 @@ pub struct Door {
 }
 
 impl Door {
-    pub fn open(config: &Config) -> Result<Door> {
+    pub fn open(config: &Config, on_files: Arc<OnFiles>) -> Result<Door> {
         let lock = open_lock(config)?;
         // A command that looks if pcsend is open holds the lock for a moment.
         let end = Instant::now() + Duration::from_millis(300);
@@ -180,11 +187,12 @@ impl Door {
                 if !ok {
                     continue;
                 }
-                let (config, count) = (config.clone(), count.clone());
+                let (config, count, on_files) = (config.clone(), count.clone(), on_files.clone());
                 count.fetch_add(1, Ordering::SeqCst);
                 std::thread::spawn(move || {
                     let work = std::panic::AssertUnwindSafe(|| {
-                        let answer = read(&mut pipe).and_then(|call| act(&config, call, &mut pipe)).unwrap_or_else(Answer::Failed);
+                        let answer =
+                            read(&mut pipe).and_then(|call| act(&config, call, &mut pipe, &*on_files)).unwrap_or_else(Answer::Failed);
                         // Waits until it was read, because closing could drop it.
                         let _ = write(&mut pipe, &answer).map(|_| pipe.sync_all());
                     });
@@ -207,7 +215,7 @@ fn open_lock(config: &Config) -> Result<File> {
 }
 
 /// Does what a command asked. If the command was stopped, writing fails and that stops the work.
-fn act(config: &Config, call: Call, pipe: &mut File) -> Result<Answer> {
+fn act(config: &Config, call: Call, pipe: &mut File, on_files: &OnFiles) -> Result<Answer> {
     Ok(match call {
         Call::Send { files, to, address, secrets } => {
             let mut last: Option<Instant> = None;
@@ -219,10 +227,15 @@ fn act(config: &Config, call: Call, pipe: &mut File) -> Result<Answer> {
                 Ok(())
             })?)
         }
-        Call::Devices => Answer::Devices(net::devices(config)?),
+        Call::Devices(true) => Answer::Devices(net::devices(config)?),
+        Call::Devices(false) => Answer::Devices(config.peers().into_iter().map(|p| (p, None)).collect()),
+        Call::Open(files) => {
+            on_files(files)?;
+            Answer::Opened
+        }
         Call::Remove(name) => {
             let peer = config.find_peer(&name)?;
-            pair::part(config, &peer)?;
+            pair::part(config, &peer);
             Answer::Peer(peer)
         }
         Call::Host => {
@@ -262,6 +275,31 @@ pub fn knock(config: &Config) -> Result<Option<File>> {
     }
 }
 
+/// Hands files to the app, and opens it first if necessary.
+/// Explorer starts one command for each selected file, all at the same time.
+pub fn open_with(config: &Config, files: Vec<PathBuf>) -> Result<()> {
+    let one_opens = File::options().create(true).truncate(false).write(true).open(config.home.join("open.first"));
+    let one_opens = one_opens.context("cannot use pcsend's folder")?;
+    one_opens.lock().context("cannot use pcsend's folder")?;
+    let pipe = match knock(config)? {
+        Some(p) => p,
+        None => {
+            crate::service::open_window()?;
+            let end = Instant::now() + Duration::from_secs(15);
+            loop {
+                std::thread::sleep(Duration::from_millis(50));
+                match knock(config)? {
+                    Some(p) => break p,
+                    None if Instant::now() < end => {}
+                    None => return err(Kind::Setup, "the pcsend window did not open"),
+                }
+            }
+        }
+    };
+    drop(one_opens);
+    ask(pipe, &Call::Open(files), |_| {}).map(drop)
+}
+
 /// Asks the open pcsend, and passes on what it says before the final answer.
 pub fn ask(mut pipe: File, call: &Call, mut meanwhile: impl FnMut(Answer)) -> Result<Answer> {
     write(&mut pipe, call)?;
@@ -277,54 +315,6 @@ pub fn ask(mut pipe: File, call: &Call, mut meanwhile: impl FnMut(Answer)) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::service::Receiver;
-
-    struct Pc {
-        dir: tempfile::TempDir,
-        config: Config,
-        _receiver: Receiver,
-        door: Door,
-    }
-
-    fn pc(name: &str) -> Pc {
-        let dir = tempfile::tempdir().unwrap();
-        let config = Config::at(dir.path().join("home")).temporary().unwrap();
-        std::fs::create_dir_all(&config.home).unwrap();
-        // The port is taken, so another one is chosen.
-        let settings = crate::config::Settings { name: Some(name.into()), inbox: Some(dir.path().join("inbox")), port: Some(1) };
-        config.save_settings(&settings).unwrap();
-        let _receiver = Receiver::start(&config).unwrap();
-        let door = Door::open(&config).unwrap();
-        Pc { dir, config, _receiver, door }
-    }
-
-    fn ask_it(pc: &Pc, call: Call) -> Result<Answer> {
-        // A command only knows the folder.
-        ask(knock(&Config::at(pc.config.home.clone())).unwrap().unwrap(), &call, |_| {})
-    }
-
-    fn peers(pc: &Pc) -> Vec<String> {
-        pc.config.peers().unwrap().into_iter().map(|p| p.name).collect()
-    }
-
-    fn pair_them(a: &Pc, b: &Pc) {
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::scope(|s| {
-            s.spawn(move || {
-                let pipe = knock(&b.config).unwrap().unwrap();
-                let code = |x| {
-                    if let Answer::Code(c) = x {
-                        tx.send(c).unwrap()
-                    }
-                };
-                assert!(matches!(ask(pipe, &Call::Host, code), Ok(Answer::Peer(_))));
-            });
-            let code = rx.recv().unwrap();
-            let join = Call::Join { code, address: Some("127.0.0.1".into()), with: None };
-            assert!(matches!(ask_it(a, join), Ok(Answer::Peer(p)) if p.name == "b"));
-        });
-    }
-
     /// Without a name or password, Windows treats a program like another user.
     #[test]
     fn other_users_cannot_open_the_pipe() {
@@ -346,41 +336,15 @@ mod tests {
         assert_eq!(as_nobody(&only_me().unwrap()), Err(Some(5)));
     }
 
-    /// One test, because pairing has a fixed port.
     #[test]
-    fn commands_use_the_open_app_and_nothing_is_kept() {
-        let (a, b) = (pc("a"), pc("b"));
-        assert!(Door::open(&a.config).is_err_and(|e| e.kind == Kind::Busy));
-        pair_them(&a, &b);
-        let file = a.dir.path().join("x.txt");
-        std::fs::write(&file, "hello").unwrap();
-        let send = |to: &str| Call::Send { files: vec![file.clone()], to: to.into(), address: None, secrets: false };
-        // Two at once.
-        std::thread::scope(|s| {
-            let both = [s.spawn(|| ask_it(&a, send("b"))), s.spawn(|| ask_it(&a, send("b")))];
-            both.into_iter().for_each(|r| assert!(matches!(r.join().unwrap(), Ok(Answer::Sent(_)))));
-        });
-        assert_eq!(std::fs::read_to_string(b.dir.path().join("inbox/x.txt")).unwrap(), "hello");
-        assert!(ask_it(&a, send("nobody")).is_err_and(|e| e.kind == Kind::NotPaired));
-        assert!(matches!(ask_it(&b, Call::Devices), Ok(Answer::Devices(d)) if d[0].0.name == "a" && d[0].1.is_some()));
-        for pc in [&a, &b] {
-            for secret in ["peers.json", "cert.der", "key.dpapi"] {
-                assert!(!pc.config.home.join(secret).exists(), "{secret}");
-            }
-        }
-        // Pairing again, after a crash, replaces the old entry.
-        pair_them(&a, &b);
-        assert_eq!((peers(&a), peers(&b)), (vec!["b".to_string()], vec!["a".to_string()]));
-        // The other PC forgets one that closes.
-        pair::leave(&a.config);
-        let end = Instant::now() + Duration::from_secs(5);
-        while !peers(&b).is_empty() && Instant::now() < end {
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        assert!(peers(&b).is_empty() && peers(&a).is_empty());
-        while a.door.working() && Instant::now() < end {
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        assert!(!a.door.working());
+    fn only_one_can_be_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config::at(dir.path().into());
+        assert!(knock(&config).unwrap().is_none());
+        let first = Door::open(&config, Arc::new(|_| Ok(()))).unwrap();
+        assert!(Door::open(&config, Arc::new(|_| Ok(()))).is_err_and(|e| e.kind == Kind::Busy));
+        assert!(knock(&config).unwrap().is_some());
+        drop(first);
+        assert!(knock(&config).unwrap().is_none());
     }
 }

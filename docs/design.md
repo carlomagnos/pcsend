@@ -59,18 +59,24 @@ It opens when pcsend is run without a command in a terminal, or when `send` gets
 
 ## Connection
 
-- Each PC has its own key, protected with Windows DPAPI. Both sides must present a key saved while pairing.
+- pcsend makes a new key each time it opens. Both sides must present the key they saw while pairing.
 - Pairing uses a 6-digit code that works once, for 2 minutes and 3 attempts. SPAKE2 turns it into a shared secret tied to the TLS session, so the code cannot be guessed offline or intercepted.
 - Order: saved LAN addresses, then mDNS discovery, then Tailscale.
 - Only private, link-local and Tailscale addresses are accepted.
 
 ## Temporary pairings
 
-`Config::temporary` keeps the key, the paired PCs and the port in memory. Pairing, sending and receiving use the same code for these and for saved ones.
+`Config` keeps the key, the connected PCs and the port in memory. Only settings, the log and the list of arrivals are on disk.
 
 - The app, or `pcsend pair` in a terminal, receives while it is open (`service::Receiver`). It tells the other PC its port while pairing.
 - When it closes it sends `Request::Bye`, and the other PC forgets it. After a crash, the old entry shows as offline and is replaced when that PC pairs again.
 - Commands find the app through a lock, `open.lock`, and a named pipe (`door.rs`). The pipe allows one Windows user and rejects other PCs. The app does the work, so keys never leave it.
+
+"Send with pcsend" in Explorer starts `pcsend-open.exe` once for each selected file. It has no window, and runs `pcsend open`. The first one opens the app if necessary, and all of them hand over their file through the pipe.
+
+`old.rs` removes what versions before 0.7 saved. The app asks before it removes their login task, because that needs admin approval.
+
+`pcsend hold` keeps pcsend open without a window for tests. It refuses to run unless `PCSEND_LOCAL_ONLY` is set.
 
 ## Module map
 
@@ -80,7 +86,8 @@ It opens when pcsend is run without a command in a terminal, or when `send` gets
 | `bin/send.rs` | The short `send` command, which only starts `pcsend send` |
 | `app.rs`, `view.rs`, `picker.rs` | The app: state and keys, drawing, choosing files |
 | `look.rs` | Sizes, times, colors and the progress line |
-| `config.rs` | Settings, identity, paired PCs |
+| `bin/pcsend-open.rs` | What Explorer starts |
+| `config.rs` | Settings, and the key and connected PCs in memory |
 | `tls.rs`, `net.rs` | Encryption, finding and connecting to a PC |
 | `pair.rs` | Pairing |
 | `proto.rs` | Messages |
@@ -89,6 +96,7 @@ It opens when pcsend is run without a command in a terminal, or when `send` gets
 | `staging.rs` | Where incoming files are put together |
 | `delta.rs` | Finds the changed pieces of large files |
 | `files.rs`, `paths.rs` | Reading and hashing, safe paths, names that look like secrets |
-| `menu.rs` | The Send to menu in Explorer |
+| `menu.rs` | Send with pcsend in Explorer |
 | `door.rs` | Lets commands use the open app |
-| `service.rs` | Background receiver, firewall, start at login |
+| `service.rs` | Receiving while pcsend is open, the firewall rule |
+| `old.rs` | Removes what older versions left |

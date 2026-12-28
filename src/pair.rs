@@ -97,12 +97,12 @@ fn my_addresses(config: &Config) -> Result<Vec<String>> {
 
 fn save(config: &Config, fingerprint: &str, name: &str, addresses: Vec<String>) -> Result<Peer> {
     let addresses = addresses.into_iter().filter(|a| a.parse::<SocketAddr>().is_ok_and(|a| net::allowed(a.ip()))).take(8).collect();
-    config.add_peer(Peer {
+    Ok(config.add_peer(Peer {
         id: fingerprint[..16].to_string(),
         name: crate::paths::clean_pc_name(name),
         fingerprint: fingerprint.to_string(),
         addresses,
-    })
+    }))
 }
 
 fn answer(conn: &mut Conn, config: &Config, id: &Identity, code: &Code) -> Result<Peer> {
@@ -193,19 +193,18 @@ fn tell(config: &Config, peer: &Peer) -> Result<()> {
 }
 
 /// Forgets a PC, and tells it so without waiting for that.
-pub fn part(config: &Config, peer: &Peer) -> Result<()> {
-    config.remove_peer(&peer.id)?;
+pub fn part(config: &Config, peer: &Peer) {
+    config.remove_peer(&peer.id);
     let (config, peer) = (config.clone(), peer.clone());
     std::thread::spawn(move || tell(&config, &peer));
-    Ok(())
 }
 
 /// Forgets every PC, just before pcsend closes. Those that do not answer quickly show this PC as offline.
 pub fn leave(config: &Config) {
-    let peers = config.peers().unwrap_or_default();
+    let peers = config.peers();
     let (tx, rx) = mpsc::channel();
     for peer in peers {
-        let _ = config.remove_peer(&peer.id);
+        config.remove_peer(&peer.id);
         let (config, tx) = (config.clone(), tx.clone());
         std::thread::spawn(move || {
             let _ = tell(&config, &peer);

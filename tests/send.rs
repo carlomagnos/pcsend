@@ -88,7 +88,7 @@ fn problems_have_clear_answers() {
     a.send(&["a.txt"]).code(2);
     let devices = |pc: &Pc| -> Value { pc.run_in(&pc.root(), &["devices"]).ok()["devices"][0].clone() };
     assert_eq!((&devices(&a)["name"], &devices(&a)["online"]), (&"laptop".into(), &true.into()));
-    b.kill_receiver();
+    b.kill();
     assert_eq!(devices(&a)["online"], false);
     a.send(&["a.txt", "laptop"]).code(3);
 }
@@ -107,11 +107,12 @@ fn interrupted_send_continues() {
         assert!(child.try_wait().unwrap().is_none(), "finished too soon");
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
-    b.kill_receiver();
+    b.kill();
     assert_eq!(child.wait().unwrap().code(), Some(8));
     let kept = size();
     assert!(names(&b).is_empty(), "a partial file is visible");
-    b.receive();
+    b.open();
+    pair(&a, &b);
     let v = a.send(&["big.bin", "laptop"]).ok();
     assert!(v["bytes_sent"].as_u64().unwrap() < SIZE as u64 - kept + 1_000_000, "{kept} {v}");
     assert!(std::fs::read(b.inbox().join("big.bin")).unwrap() == content);
@@ -135,12 +136,13 @@ fn links_are_never_followed() {
 #[test]
 fn older_settings_still_work() {
     let (a, mut b) = two();
-    b.kill_receiver();
+    b.kill();
     let settings = b.home().join("settings.json");
     let mut v: Value = serde_json::from_slice(&std::fs::read(&settings).unwrap()).unwrap();
     v["root"] = "D:\\projects".into();
     std::fs::write(&settings, v.to_string()).unwrap();
-    b.receive();
+    b.open();
+    pair(&a, &b);
     a.write("a.txt", "1");
     a.send(&["a.txt", "laptop"]).ok();
     assert_eq!(text(&b, "a.txt"), "1");
@@ -173,41 +175,51 @@ fn stopping_in_the_last_step_keeps_what_arrived() {
     assert!(!b.inbox().join(".pcsend").exists(), "nothing is unfinished");
 }
 
+/// Removes the test's own registry key.
+struct Classes(String);
+
+impl Drop for Classes {
+    fn drop(&mut self) {
+        let _ = std::process::Command::new("reg").args(["delete", &format!(r"HKCU\{}", self.0), "/f"]).output();
+    }
+}
+
 #[test]
-fn explorer_menu_sends_files() {
-    let (a, b) = two();
-    let menu = a.dir.path().join("SendTo");
-    std::fs::create_dir_all(&menu).unwrap();
-    std::fs::write(menu.join("Mail.lnk"), "someone else's").unwrap();
-    std::fs::write(menu.join("old-pc (pcsend).lnk"), "no longer paired").unwrap();
+fn explorer_menu_opens_files_in_the_app() {
+    let mut a = Pc::new("desktop");
+    a.open();
+    let classes = Classes(format!(r"Software\pcsend-test-{}", std::process::id()));
     let run = |args: &[&str]| {
-        let out = a.command(a.dir.path(), args).env("PCSEND_SENDTO", &menu).output().unwrap();
+        let out = a.command(a.dir.path(), args).env("PCSEND_CLASSES", &classes.0).output().unwrap();
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     };
-    let list = || -> Vec<String> {
-        let mut l: Vec<_> = std::fs::read_dir(&menu).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
-        l.sort();
-        l
+    let read = |kind: &str| {
+        let key = format!(r"HKCU\{}\{kind}\shell\pcsend\command", classes.0);
+        let out = std::process::Command::new("reg").args(["query", &key, "/ve"]).output().unwrap();
+        String::from_utf8_lossy(&out.stdout).split_once("REG_SZ").map(|(_, v)| v.trim().to_string())
     };
     run(&["menu"]);
-    assert_eq!(list(), ["Mail.lnk", "laptop (pcsend).lnk"]);
+    let command = read("*").unwrap();
+    assert_eq!(read("Directory").as_ref(), Some(&command));
+    assert_eq!(command, format!("\"{}\" \"%1\"", env!("CARGO_BIN_EXE_pcsend-open")));
 
-    // Explorer starts the shortcut's program with its arguments, then the files.
-    let link = menu.join("laptop (pcsend).lnk");
-    let script = "$l = (New-Object -ComObject WScript.Shell).CreateShortcut($env:LINK); $l.TargetPath; $l.Arguments";
-    let out = std::process::Command::new("powershell.exe").args(["-NoProfile", "-Command", script]).env("LINK", &link).output().unwrap();
-    let text = String::from_utf8(out.stdout).unwrap();
-    let (target, args) = text.trim().split_once("\r\n").unwrap();
-    assert_eq!(std::fs::canonicalize(target).unwrap(), std::fs::canonicalize(env!("CARGO_BIN_EXE_pcsend")).unwrap());
-    a.write("50% off & more.txt", "1");
-    a.write("other.txt", "2");
-    let files = [a.at("50% off & more.txt"), a.at("other.txt")];
-    let all: Vec<&str> = args.split(' ').chain(files.iter().map(|f| f.to_str().unwrap())).collect();
-    run(&all);
-    assert_eq!(names(&b), ["50% off & more.txt", "other.txt"]);
+    // Explorer starts it once for each file, all at the same time.
+    let mut files: Vec<String> = (0..12).map(|i| a.at(&format!("50% off & more {i}.txt")).display().to_string()).collect();
+    let start = |f: &String| {
+        let mut c = std::process::Command::new(env!("CARGO_BIN_EXE_pcsend-open"));
+        c.arg(f).envs(a.command(a.dir.path(), &[]).get_envs().map(|(k, v)| (k.to_owned(), v.unwrap().to_owned()))).spawn().unwrap()
+    };
+    let all: Vec<_> = files.iter().map(start).collect();
+    all.into_iter().for_each(|mut c| assert!(c.wait().unwrap().success()));
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    let mut chosen = a.chosen.lock().unwrap().clone();
+    chosen.sort();
+    files.sort();
+    assert_eq!(chosen, files);
 
     run(&["menu", "--remove"]);
-    assert_eq!(list(), ["Mail.lnk"]);
+    run(&["menu", "--remove"]);
+    assert_eq!((read("*"), read("Directory")), (None, None));
 }
 
 #[test]
@@ -246,10 +258,11 @@ fn interrupted_folder_of_small_files_continues() {
         assert!(child.try_wait().unwrap().is_none(), "finished too soon");
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
-    b.kill_receiver();
+    b.kill();
     assert_eq!(child.wait().unwrap().code(), Some(8));
     assert!(names(&b).is_empty(), "an unfinished folder is visible");
-    b.receive();
+    b.open();
+    pair(&a, &b);
     a.send(&["many", "laptop"]).ok();
     assert_eq!(files(&b.inbox().join("many")), files(&a.at("many")));
     assert_eq!(names(&b), ["many"]);

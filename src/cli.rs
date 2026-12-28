@@ -5,7 +5,7 @@ use crate::door::{self, Answer, Call, Door};
 use crate::error::{Error, Kind, Result, err};
 use crate::look::{self, DONE, OFF, ON, Paint, Progress, paint, plural, size};
 use crate::phone::{self, Phones};
-use crate::{app, menu, net, pair, send, service, staging};
+use crate::{app, menu, net, old, pair, send, service, staging};
 use clap::{Args, Parser, Subcommand};
 use serde_json::{Value, json};
 use std::io::{IsTerminal, Write};
@@ -42,16 +42,22 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Send files or folders to a paired PC's inbox
+    /// Send files or folders to a connected PC
     Send(SendArgs),
-    /// List paired PCs and whether they are online
+    /// List connected PCs and whether they are online
     Devices,
-    /// Add paired PCs to the Send to menu in Explorer
+    /// Add "Send with pcsend" to the right-click menu in Explorer
     Menu(MenuArgs),
     /// Connect a phone or PC: run without a code on one, then with its code on the other
     Pair(PairArgs),
-    /// Receive files in the background
-    Receive(ReceiveArgs),
+    /// Let other devices reach this PC while pcsend is open. Windows asks for admin approval
+    Firewall(FirewallArgs),
+    /// Choose files in the app, and open it if necessary. Used by the right-click menu
+    #[command(hide = true)]
+    Open { files: Vec<PathBuf> },
+    /// Stays open without a window until its input ends. Only for tests
+    #[command(hide = true)]
+    Hold,
 }
 
 #[derive(Args)]
@@ -63,9 +69,6 @@ struct SendArgs {
     /// Name of the paired PC, instead of putting it last
     #[arg(long, value_name = "DEVICE")]
     to: Option<String>,
-    /// Keep the window open long enough to read it. Used by the Send to menu
-    #[arg(long, hide = true, conflicts_with = "json")]
-    window: bool,
     /// Also send files inside folders that look like secrets, such as .env
     #[arg(long)]
     include_secrets: bool,
@@ -94,43 +97,29 @@ struct PairArgs {
     /// Name other PCs see for this one
     #[arg(long, value_name = "NAME")]
     name: Option<String>,
-    /// List paired PCs and whether they are online
+    /// List connected PCs and whether they are online
     #[arg(long, conflicts_with_all = ["code", "remove"])]
     list: bool,
-    /// Stop trusting a PC
+    /// Disconnect a PC
     #[arg(long, value_name = "DEVICE", conflicts_with = "code")]
     remove: Option<String>,
 }
 
 #[derive(Args)]
-struct ReceiveArgs {
-    /// Folder for files that others send. Normally Downloads
-    #[arg(long, value_name = "FOLDER")]
-    inbox: Option<PathBuf>,
-    /// Port to listen on
+#[group(multiple = false)]
+struct FirewallArgs {
+    /// Remove the rule again
     #[arg(long)]
-    port: Option<u16>,
-    /// Show whether it is running, and any setup problems
-    #[arg(long, group = "mode")]
+    remove: bool,
+    /// Only show whether something blocks other devices
+    #[arg(long)]
     status: bool,
-    /// Stop receiving
-    #[arg(long, group = "mode")]
-    stop: bool,
-    /// Allow it in the firewall and start it at login. Windows asks for admin approval
-    #[arg(long, group = "mode")]
-    install: bool,
-    /// Undo --install
-    #[arg(long, group = "mode")]
-    uninstall: bool,
-    /// Run in this window instead of the background
-    #[arg(long, group = "mode")]
-    foreground: bool,
-    #[arg(long, hide = true, group = "mode", requires = "user")]
-    install_as_admin: bool,
-    #[arg(long, hide = true, group = "mode")]
-    uninstall_as_admin: bool,
     #[arg(long, hide = true)]
-    user: Option<String>,
+    allow_as_admin: bool,
+    #[arg(long, hide = true)]
+    remove_as_admin: bool,
+    #[arg(long, hide = true)]
+    forget_login_as_admin: bool,
 }
 
 /// JSON for programs, text for people, and an exit code.
@@ -167,23 +156,16 @@ pub fn main() -> i32 {
             return e.exit_code();
         }
     };
-    let window = matches!(&cli.command, Cmd::Send(a) if a.window);
     let result = Config::open().and_then(|c| match cli.command {
         Cmd::Send(a) => run_send(&c, a, cli.json),
-        Cmd::Menu(a) => run_menu(&c, a),
+        Cmd::Menu(a) => run_menu(a),
         Cmd::Devices => list_devices(&c),
         Cmd::Pair(a) => run_pair(&c, a, cli.json),
-        Cmd::Receive(a) => run_receive(&c, a),
+        Cmd::Firewall(a) => run_firewall(a),
+        Cmd::Open { files } => door::open_with(&c, files).and_then(|_| output(json!({}), "")),
+        Cmd::Hold => hold(&c),
     });
-    let failed = result.is_err();
-    let code = finish(cli.json, result);
-    if window && failed {
-        eprintln!("Press Enter to close.");
-        let _ = std::io::stdin().read_line(&mut String::new());
-    } else if window {
-        std::thread::sleep(Duration::from_secs(3));
-    }
-    code
+    finish(cli.json, result)
 }
 
 fn finish(json: bool, result: Result<Output>) -> i32 {
@@ -216,18 +198,18 @@ fn dot(p: Paint, symbol: &str) -> String {
     if look::colors() { format!("{} ", paint(p, symbol)) } else { String::new() }
 }
 
+/// The open app, which does the work.
+fn app(config: &Config) -> Result<std::fs::File> {
+    door::knock(config)?
+        .ok_or_else(|| Error::new(Kind::NotPaired, "pcsend is not open. Open it here and on the other PC, and press p to pair"))
+}
+
 fn strange() -> Error {
     Error::new(Kind::Internal, "unexpected answer from the open pcsend")
 }
 
 fn list_devices(config: &Config) -> Result<Output> {
-    let devices = match door::knock(config)? {
-        Some(pipe) => match door::ask(pipe, &Call::Devices, |_| {})? {
-            Answer::Devices(d) => d,
-            _ => return Err(strange()),
-        },
-        None => net::devices(config)?,
-    };
+    let Answer::Devices(devices) = door::ask(app(config)?, &Call::Devices(true), |_| {})? else { return Err(strange()) };
     let (peers, online): (Vec<Peer>, Vec<Option<String>>) = devices.into_iter().unzip();
     let list: Vec<Value> =
         peers.iter().zip(&online).map(|(p, o)| json!({"name": p.name, "id": p.id, "online": o.is_some(), "via": o})).collect();
@@ -238,36 +220,46 @@ fn list_devices(config: &Config) -> Result<Output> {
     };
     let mut text: String = peers.iter().zip(&online).map(line).collect();
     if peers.is_empty() {
-        text = "No paired PCs yet. Run `pcsend pair`".into();
+        text = "No PC is connected. Press p in pcsend on both PCs".into();
     }
     output(json!({"devices": list}), text)
 }
 
-fn run_menu(config: &Config, a: MenuArgs) -> Result<Output> {
+fn run_menu(a: MenuArgs) -> Result<Output> {
     if a.remove {
-        let folder = menu::remove()?;
-        return output(json!({"devices": [], "folder": folder}), "Removed from the Send to menu");
+        menu::remove()?;
+        return output(json!({"menu": false}), "Removed from the right-click menu");
     }
-    let (names, folder) = menu::add(config)?;
-    let text = format!(
-        "Added {} to the Send to menu. Right-click files in Explorer to use it.\nRun this again after pairing another PC.",
-        names.join(", ")
-    );
-    output(json!({"devices": names, "folder": folder}), text)
+    menu::add()?;
+    output(
+        json!({"menu": true}),
+        "Added. Right-click files in Explorer and choose Send with pcsend.\nOn Windows 11 it is under Show more options.",
+    )
 }
 
 /// True if every argument is a file, so the PC is still missing.
-fn no_device(config: &Config, what: &[PathBuf]) -> Result<bool> {
-    let Some(last) = what.last() else { return Ok(false) };
+fn no_device(open: Option<std::fs::File>, what: &[PathBuf]) -> Result<bool> {
+    let Some(last) = what.last().filter(|_| what.iter().all(|w| w.exists())) else { return Ok(false) };
+    let Some(pipe) = open else { return Ok(true) };
+    let Answer::Devices(pcs) = door::ask(pipe, &Call::Devices(false), |_| {})? else { return Err(strange()) };
     let name = last.to_string_lossy();
-    let paired = config.peers()?.iter().any(|p| p.name.eq_ignore_ascii_case(&name) || p.id == name);
-    Ok(!paired && what.iter().all(|w| w.exists()))
+    Ok(!pcs.iter().any(|(p, _)| p.name.eq_ignore_ascii_case(&name) || p.id == name))
+}
+
+/// The app was started in another folder.
+fn full(what: &[PathBuf]) -> Result<Vec<PathBuf>> {
+    let one = |p: &PathBuf| std::path::absolute(p).map_err(|e| Error::new(Kind::Usage, format!("cannot find {}: {e}", p.display())));
+    what.iter().map(one).collect()
 }
 
 fn run_send(config: &Config, mut a: SendArgs, json: bool) -> Result<Output> {
     let started = Instant::now();
-    if a.to.is_none() && !json && in_terminal() && a.address.is_none() && !a.include_secrets && no_device(config, &a.what)? {
-        app::run(config.clone(), a.what)?;
+    if a.to.is_none() && !json && in_terminal() && a.address.is_none() && !a.include_secrets && no_device(door::knock(config)?, &a.what)? {
+        let files = full(&a.what)?;
+        match door::knock(config)? {
+            Some(pipe) => drop(door::ask(pipe, &Call::Open(files), |_| {})?),
+            None => app::run(config.clone(), files)?,
+        }
         return output(json!({}), "");
     }
     let last = |a: &mut SendArgs| a.what.pop().unwrap_or_default().to_string_lossy().into_owned();
@@ -276,27 +268,14 @@ fn run_send(config: &Config, mut a: SendArgs, json: bool) -> Result<Output> {
         return err(Kind::Usage, "say what to send and where, for example: pcsend send photo.jpg laptop");
     }
     let mut progress = Progress::new(!json);
-    let result = match door::knock(config)? {
-        Some(pipe) => {
-            // The app was started in another folder.
-            let full =
-                |p: &PathBuf| std::path::absolute(p).map_err(|e| Error::new(Kind::Usage, format!("cannot find {}: {e}", p.display())));
-            let files = a.what.iter().map(full).collect::<Result<_>>()?;
-            let call = Call::Send { files, to: device, address: a.address, secrets: a.include_secrets };
-            door::ask(pipe, &call, |m| {
-                if let Answer::Progress(done, total) = m {
-                    progress.show(done, total);
-                }
-            })
-            .and_then(|m| if let Answer::Sent(o) = m { Ok(o) } else { Err(strange()) })
-        }
-        None => send::send(config, &a.what, &device, a.address.as_deref(), a.include_secrets, &mut |done, total| {
+    let call = Call::Send { files: full(&a.what)?, to: device, address: a.address, secrets: a.include_secrets };
+    let result = door::ask(app(config)?, &call, |m| {
+        if let Answer::Progress(done, total) = m {
             progress.show(done, total);
-            Ok(())
-        }),
-    };
+        }
+    });
     progress.clear();
-    let o = result?;
+    let Answer::Sent(o) = result? else { return Err(strange()) };
     let seconds = started.elapsed().as_secs_f64();
     let line = |s: &send::Saved| {
         let arrow = paint(Paint::Dim, format!("-> {}{}", s.path, if s.already { " (already there)" } else { "" }));
@@ -327,15 +306,8 @@ fn run_pair(config: &Config, a: PairArgs, json: bool) -> Result<Output> {
     }
     let peer = |m| if let Answer::Peer(p) = m { Ok(p) } else { Err(strange()) };
     if let Some(name) = a.remove {
-        let gone = match door::knock(config)? {
-            Some(pipe) => door::ask(pipe, &Call::Remove(name), |_| {}).and_then(peer)?,
-            None => {
-                let found = config.find_peer(&name)?;
-                config.remove_peer(&found.id)?;
-                found
-            }
-        };
-        return output(json!({"removed": gone.name}), format!("{} can no longer send to this PC", gone.name));
+        let gone = door::ask(app(config)?, &Call::Remove(name), |_| {}).and_then(peer)?;
+        return output(json!({"removed": gone.name}), format!("{} is disconnected", gone.name));
     }
     if let Some(name) = &a.name {
         let mut s = config.settings()?;
@@ -343,34 +315,23 @@ fn run_pair(config: &Config, a: PairArgs, json: bool) -> Result<Output> {
         config.save_settings(&s)?;
     }
     let mut waiting = Waiting { json, live: !json && look::colors() && std::io::stderr().is_terminal(), shown: u64::MAX };
-    let paired = if let Some(pipe) = door::knock(config)? {
-        // The open app keeps the connection.
-        let call = match a.code {
-            Some(code) => Call::Join { code, address: a.address, with: a.with },
-            None => Call::Host,
-        };
-        let result = door::ask(pipe, &call, |m| match m {
-            Answer::Code(digits) => waiting.code(&digits, None, true),
-            Answer::Left(left) => waiting.left(left),
-            _ => {}
-        });
-        waiting.done();
-        result.and_then(peer)?
-    } else if !json && in_terminal() {
-        return session(config, a, waiting);
-    } else if let Some(code) = a.code {
-        pair::join(config, &code, a.address.as_deref(), a.with.as_deref())?
-    } else {
-        let code = pair::Code::new().into();
-        pair::host(config, &code, |left| {
-            // The first call comes when it is ready.
-            if waiting.shown == u64::MAX {
-                waiting.code(&code.digits, None, false);
-            }
-            waiting.left(left);
-            true
-        })?
+    // A person can keep a window open. A script needs the app.
+    let pipe = match door::knock(config)? {
+        None if !json && in_terminal() => return session(config, a, waiting),
+        Some(pipe) => pipe,
+        None => app(config)?,
     };
+    let call = match a.code {
+        Some(code) => Call::Join { code, address: a.address, with: a.with },
+        None => Call::Host,
+    };
+    let result = door::ask(pipe, &call, |m| match m {
+        Answer::Code(digits) => waiting.code(&digits, None),
+        Answer::Left(left) => waiting.left(left),
+        _ => {}
+    });
+    waiting.done();
+    let paired = result.and_then(peer)?;
     output(json!({"paired": paired.name, "id": paired.id}), format!("Paired with {}", paint(Paint::Good, &paired.name)))
 }
 
@@ -382,7 +343,7 @@ struct Waiting {
 }
 
 impl Waiting {
-    fn code(&self, digits: &str, phones: Option<&Phones>, app_open: bool) {
+    fn code(&self, digits: &str, phones: Option<&Phones>) {
         let mut out = std::io::stdout();
         let _ = if self.json {
             writeln!(out, "{}", json!({"event": "code", "code": digits, "expires_seconds": 120}))
@@ -398,7 +359,7 @@ impl Waiting {
                 } else {
                     let _ = writeln!(out, "On a phone, open {link} and type the code.");
                 }
-            } else if app_open {
+            } else {
                 let _ = writeln!(out, "To connect a phone, press p in the pcsend window that is open.");
             }
             let wait = if self.live { "" } else { "\nWaiting up to 2 minutes..." };
@@ -425,8 +386,9 @@ impl Waiting {
 
 /// Pairs in this window and stays connected until the person ends it.
 fn session(config: &Config, a: PairArgs, mut waiting: Waiting) -> Result<Output> {
-    let config = &config.temporary()?;
-    let door = Door::open(config)?;
+    let no_app = |_| err(Kind::Busy, "pcsend is open in a terminal, not as the app. Press Enter there first, or use `pcsend send`");
+    let door = Door::open(config, std::sync::Arc::new(no_app))?;
+    old::clean(config);
     let _receiver = service::Receiver::start(config)?;
     pair::leave_with_the_window(config);
     let gone = |name: &str| output(json!({"disconnected": name}), format!("{name} is disconnected"));
@@ -445,7 +407,7 @@ fn session(config: &Config, a: PairArgs, mut waiting: Waiting) -> Result<Output>
     let result = pair::host(config, &code, |left| {
         // The first call comes when it is ready.
         if !std::mem::replace(&mut announced, true) {
-            waiting.code(&code.digits, phones.as_ref(), false);
+            waiting.code(&code.digits, phones.as_ref());
         }
         waiting.left(left);
         connected = connected.take().or_else(|| phone.try_recv().ok());
@@ -502,7 +464,7 @@ fn stay_with_pc(config: &Config, door: &Door, peer: &Peer) -> Result<()> {
             println!("{}{name} arrived", dot(Paint::Good, DONE));
         }
         known = now;
-        if !config.peers()?.iter().any(|p| p.id == peer.id) {
+        if !config.peers().iter().any(|p| p.id == peer.id) {
             return Ok(());
         }
         let unfinished = staging::arriving(&config.home) || door.working();
@@ -547,69 +509,44 @@ fn stay(config: &Config, phones: &Phones, name: &str, live: bool) -> Result<()> 
     }
 }
 
-fn run_receive(config: &Config, a: ReceiveArgs) -> Result<Output> {
-    if a.install_as_admin {
-        service::install_as_admin(&a.user.unwrap_or_default())?;
+fn run_firewall(a: FirewallArgs) -> Result<Output> {
+    if a.allow_as_admin {
+        service::allow_as_admin()?;
+    } else if a.remove_as_admin {
+        service::disallow_as_admin()?;
+    } else if a.forget_login_as_admin {
+        service::forget_login_as_admin()?;
+    } else if a.remove {
+        service::disallow()?;
+    } else if !a.status {
+        service::allow()?;
+    }
+    if a.allow_as_admin || a.remove_as_admin || a.forget_login_as_admin {
         return output(json!({}), "");
     }
-    if a.uninstall_as_admin {
-        service::uninstall_as_admin()?;
-        return output(json!({}), "");
+    let (allowed, public) = (service::allowed(), service::public_network());
+    let mut text =
+        if allowed { "Allowed in Windows Firewall\n" } else { "Not allowed in Windows Firewall. Run `pcsend firewall`\n" }.to_string();
+    if let Some(p) = &public {
+        text += &format!("{} {p}\n", paint(Paint::Warn, "warning:"));
     }
-    let mut settings = config.settings()?;
-    if a.inbox.is_some() || a.port.is_some() {
-        if let Some(inbox) = &a.inbox {
-            let full = std::path::absolute(inbox).map_err(|e| Error::new(Kind::Usage, e.to_string()))?;
-            std::fs::create_dir_all(&full).map_err(|e| Error::new(Kind::Usage, format!("cannot use {}: {e}", full.display())))?;
-            settings.inbox = Some(service::check_folder(&full)?);
-        }
-        let new_port = a.port.is_some_and(|p| p != config.port().unwrap_or(0));
-        if new_port && service::running(config)?.is_some() {
-            return err(Kind::Usage, "stop the receiver before changing its port");
-        }
-        settings.port = a.port.or(settings.port);
-        config.save_settings(&settings)?;
+    output(json!({"allowed": allowed, "warning": public}), text)
+}
+
+/// The app without a window.
+fn hold(config: &Config) -> Result<Output> {
+    if !net::local_only() {
+        return err(Kind::Usage, "this is only for tests");
     }
-    if a.stop {
-        let was = service::stop(config)?;
-        return output(json!({"running": false, "was_running": was}), if was { "Stopped" } else { "It was not running" });
-    }
-    if a.uninstall {
-        service::uninstall()?;
-        return output(json!({"installed": false}), "Removed the firewall rule and start at login");
-    }
-    if a.foreground {
-        service::serve(config)?;
-        return output(json!({"running": false}), "Stopped");
-    }
-    if a.install {
-        service::install()?;
-    }
-    let mut running = service::running(config)?;
-    let already = running.is_some();
-    if !a.status && !already {
-        running = Some(service::start(config)?);
-    }
-    let warnings = service::warnings();
-    let inbox = config.inbox()?.display().to_string();
-    let login = service::starts_at_login();
-    let mut text = match &running {
-        Some(r) => format!(
-            "{}Receiving on port {}{}\nFiles arrive in {inbox}\n",
-            dot(Paint::Good, ON),
-            r.port,
-            if already { " (already running)" } else { "" }
-        ),
-        None => format!("{}Not receiving\n", dot(Paint::Warn, OFF)),
+    let show = |files: Vec<PathBuf>| {
+        println!("{}", json!({"files": files}));
+        Ok(())
     };
-    text += if login { "Starts at login\n" } else { "Does not start at login\n" };
-    warnings.iter().for_each(|w| text += &format!("{} {w}\n", paint(Paint::Warn, "warning:")));
-    output(
-        json!({
-            "running": running.is_some(), "already_running": already, "inbox": inbox,
-            "port": running.as_ref().map(|r| r.port), "starts_at_login": login,
-            "name": config.name()?, "warnings": warnings,
-        }),
-        text,
-    )
+    let _door = Door::open(config, std::sync::Arc::new(show))?;
+    let _receiver = service::Receiver::start(config)?;
+    old::clean(config);
+    println!("{}", json!({"ready": true}));
+    let _ = std::io::stdin().read_line(&mut String::new());
+    pair::leave(config);
+    output(json!({}), "")
 }

@@ -563,10 +563,7 @@ pub fn handle(conn: &mut Conn, config: &Config, peer: &Peer) -> Result<bool> {
     }
     conn.set_timeout(None)?;
     if let Request::Bye = request {
-        // Saved pairings stay until they are removed here.
-        if config.live.is_some() {
-            config.remove_peer(&peer.id)?;
-        }
+        config.remove_peer(&peer.id);
         return Ok(false);
     }
     let Request::Send(offer) = request else { return err(Kind::Rejected, "unexpected message") };

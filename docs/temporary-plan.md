@@ -1,6 +1,6 @@
 # Plan: temporary PC pairings
 
-Status: steps 1 and 2 are built (0.6.0). Step 3, the test on both PCs, is next. This is step 6 of [phone-plan.md](phone-plan.md).
+Status: built in 0.7.0. The test on two real PCs is still open. The Send to menu became **Send with pcsend** in the right-click menu. This is step 6 of [phone-plan.md](phone-plan.md).
 
 ## What changes for you
 

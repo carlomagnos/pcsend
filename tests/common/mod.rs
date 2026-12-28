@@ -1,4 +1,4 @@
-//! Simulates PCs: each has its own settings, name, port and receiver process.
+//! Simulates PCs: each has its own settings, name, ports and open pcsend.
 #![allow(dead_code)]
 
 use serde_json::Value;
@@ -6,8 +6,8 @@ use std::io::{BufRead, BufReader};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use tempfile::TempDir;
 
 static PORT: AtomicU16 = AtomicU16::new(1);
@@ -38,7 +38,12 @@ pub struct Pc {
     pub name: String,
     pub dir: TempDir,
     pub port: u16,
-    receiver: Option<Child>,
+    pub pair_port: u16,
+    /// How long its codes work.
+    pub seconds: &'static str,
+    open: Option<Child>,
+    /// Files that were chosen in Explorer.
+    pub chosen: Arc<Mutex<Vec<String>>>,
 }
 
 pub struct Ran {
@@ -65,7 +70,8 @@ impl Pc {
     pub fn new(name: &str) -> Pc {
         let dir = tempfile::Builder::new().prefix("pcsend-test-").tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("files")).unwrap();
-        let pc = Pc { name: name.into(), dir, port: next_port(), receiver: None };
+        let pc =
+            Pc { name: name.into(), dir, port: next_port(), pair_port: next_port(), seconds: "60", open: None, chosen: Arc::default() };
         std::fs::create_dir_all(pc.home()).unwrap();
         let settings = serde_json::json!({"name": name, "port": pc.port});
         std::fs::write(pc.home().join("settings.json"), settings.to_string()).unwrap();
@@ -97,6 +103,8 @@ impl Pc {
             .env("PCSEND_HOME", self.home())
             .env("PCSEND_NO_DISCOVERY", "1")
             .env("PCSEND_LOCAL_ONLY", "1")
+            .env("PCSEND_PAIR_PORT", self.pair_port.to_string())
+            .env("PCSEND_PAIR_SECONDS", self.seconds)
             .stdin(Stdio::null());
         c
     }
@@ -123,31 +131,32 @@ impl Pc {
         self.home().join("inbox")
     }
 
-    pub fn receive(&mut self) {
-        let mut c = self.command(self.dir.path(), &["receive", "--foreground"]);
-        c.stdout(Stdio::null()).stderr(Stdio::null());
-        c.stderr(Stdio::piped());
-        let mut child = c.spawn().unwrap();
-        // Rewritten on every start, unlike the port, which can still be closing.
-        let ready = self.home().join("receive.json");
-        for _ in 0..400 {
-            let pid = std::fs::read(&ready).ok().and_then(|d| serde_json::from_slice::<Value>(&d).ok()).map(|v| v["pid"].clone());
-            if pid == Some(child.id().into()) {
-                self.receiver = Some(child);
-                return;
+    /// Opens pcsend without its window.
+    pub fn open(&mut self) {
+        let mut child = self.command(self.dir.path(), &["hold"]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        let mut out = BufReader::new(child.stdout.take().unwrap()).lines().map_while(Result::ok);
+        assert_eq!(out.next().as_deref(), Some(r#"{"ready":true}"#), "{} did not open", self.name);
+        let chosen = self.chosen.clone();
+        std::thread::spawn(move || {
+            for line in out {
+                let v: Value = serde_json::from_str(&line).unwrap_or_default();
+                let files = v["files"].as_array().cloned().unwrap_or_default();
+                chosen.lock().unwrap().extend(files.iter().filter_map(|f| Some(f.as_str()?.to_string())));
             }
-            if child.try_wait().unwrap().is_some() {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(25));
-        }
-        let _ = child.kill();
-        let out = child.wait_with_output().unwrap();
-        panic!("the receiver of {} did not start: {}", self.name, String::from_utf8_lossy(&out.stderr));
+        });
+        self.open = Some(child);
     }
 
-    pub fn kill_receiver(&mut self) {
-        if let Some(mut c) = self.receiver.take() {
+    /// Closes it like a person does.
+    pub fn close(&mut self) {
+        let mut child = self.open.take().unwrap();
+        drop(child.stdin.take());
+        assert!(child.wait().unwrap().success());
+    }
+
+    /// Ends it without warning, like a crash.
+    pub fn kill(&mut self) {
+        if let Some(mut c) = self.open.take() {
             let _ = c.kill();
             let _ = c.wait();
         }
@@ -156,19 +165,13 @@ impl Pc {
 
 impl Drop for Pc {
     fn drop(&mut self) {
-        self.kill_receiver();
+        self.kill();
     }
 }
 
-/// Starts `pair` and returns the process and its code.
-pub fn show_code(pc: &Pc, pair_port: u16, seconds: &str) -> (Child, String) {
-    let mut child = pc
-        .command(pc.dir.path(), &["pair", "--json"])
-        .env("PCSEND_PAIR_PORT", pair_port.to_string())
-        .env("PCSEND_PAIR_SECONDS", seconds)
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
+/// Runs `pair` and returns the process and its code.
+pub fn show_code(pc: &Pc) -> (Child, String) {
+    let mut child = pc.command(pc.dir.path(), &["pair", "--json"]).stdout(Stdio::piped()).spawn().unwrap();
     let mut line = String::new();
     let mut out = BufReader::new(child.stdout.take().unwrap());
     out.read_line(&mut line).unwrap();
@@ -178,13 +181,16 @@ pub fn show_code(pc: &Pc, pair_port: u16, seconds: &str) -> (Child, String) {
     (child, v["code"].as_str().unwrap().to_string())
 }
 
-pub fn enter_code(pc: &Pc, pair_port: u16, code: &str) -> Ran {
-    let address = format!("127.0.0.1:{pair_port}");
+/// Enters a code on one PC that another one shows.
+pub fn enter_code(pc: &Pc, on: &Pc, code: &str) -> Ran {
+    let address = format!("127.0.0.1:{}", on.pair_port);
     pc.run_in(pc.dir.path(), &["pair", code, "--address", &address])
 }
 
-pub fn free_port() -> u16 {
-    next_port()
+pub fn pair(a: &Pc, b: &Pc) {
+    let (mut host, code) = show_code(b);
+    enter_code(a, b, &code).ok();
+    assert!(host.wait().unwrap().success());
 }
 
 /// Repeatable content that does not compress.
@@ -220,14 +226,17 @@ pub fn files(root: &Path) -> std::collections::BTreeMap<String, (std::time::Syst
     out
 }
 
-/// Two paired PCs, both receiving.
+/// Two PCs where pcsend is open.
+pub fn opened(a: &str, b: &str) -> (Pc, Pc) {
+    let (mut a, mut b) = (Pc::new(a), Pc::new(b));
+    a.open();
+    b.open();
+    (a, b)
+}
+
+/// Two paired PCs.
 pub fn two() -> (Pc, Pc) {
-    let (mut a, mut b) = (Pc::new("desktop"), Pc::new("laptop"));
-    let port = free_port();
-    let (mut host, code) = show_code(&b, port, "60");
-    enter_code(&a, port, &code).ok();
-    assert!(host.wait().unwrap().success());
-    a.receive();
-    b.receive();
+    let (a, b) = opened("desktop", "laptop");
+    pair(&a, &b);
     (a, b)
 }

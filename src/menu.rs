@@ -1,73 +1,80 @@
-//! Adds paired PCs to the Send to menu in Explorer.
+//! "Send with pcsend" when files or folders are right-clicked in Explorer.
 //!
-//! Each PC is a normal Windows shortcut, so dropping files on a copy of it works too.
+//! Explorer starts `pcsend-open.exe` once for each selected file, and each one hands its file to
+//! the open app. All of it is in the current user's part of the registry, so it needs no admin rights.
 
-use crate::config::Config;
-use crate::error::{Error, Kind, Result, err};
-use crate::service::quiet;
-use std::path::PathBuf;
+use crate::error::{Context, Error, Kind, Result, err};
+use std::ptr::{null, null_mut};
+use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
+use windows_sys::Win32::System::Registry::*;
 
-/// Only shortcuts that end like this are ever changed or removed.
-const END: &str = " (pcsend).lnk";
+const TEXT: &str = "Send with pcsend";
 
-// Values arrive as environment variables, so none of them can be read as code.
-const SCRIPT: &str = r#"
-$ErrorActionPreference = 'Stop'
-[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
-$dir = $env:PCSEND_SENDTO
-if (-not $dir) { $dir = [Environment]::GetFolderPath('SendTo') }
-if (-not (Test-Path -LiteralPath $dir -PathType Container)) { exit 3 }
-$names = @($env:PCSEND_MENU_NAMES -split '/' | Where-Object { $_ })
-$keep = @($names | ForEach-Object { $_ + $env:PCSEND_MENU_END })
-Get-ChildItem -LiteralPath $dir -File |
-    Where-Object { $_.Name.EndsWith($env:PCSEND_MENU_END) -and $keep -notcontains $_.Name } |
-    Remove-Item -Force
-$shell = New-Object -ComObject WScript.Shell
-foreach ($name in $names) {
-    $link = $shell.CreateShortcut((Join-Path $dir ($name + $env:PCSEND_MENU_END)))
-    $link.TargetPath = $env:PCSEND_MENU_EXE
-    $link.Arguments = "send --window --to $name"
-    $link.Description = "Send to $name with pcsend"
-    $link.Save()
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain([0]).collect()
 }
-Write-Output $dir
-"#;
 
-/// Makes the menu show exactly these PCs. Returns the folder with the shortcuts.
-fn show(names: &[String]) -> Result<String> {
-    let exe = std::env::current_exe().map_err(|e| Error::new(Kind::Internal, e.to_string()))?;
-    let out = quiet("powershell.exe")
-        .args(["-NoProfile", "-NonInteractive", "-Command", SCRIPT])
-        .env("PCSEND_MENU_EXE", exe)
-        .env("PCSEND_MENU_END", END)
-        .env("PCSEND_MENU_NAMES", names.join("/"))
-        .output()
-        .map_err(|e| Error::new(Kind::Setup, format!("cannot start PowerShell: {e}")))?;
-    if !out.status.success() {
-        let why = String::from_utf8_lossy(&out.stderr);
-        let why = why.lines().next().unwrap_or("the Send to folder was not found");
-        return err(Kind::Setup, format!("cannot change the Send to menu: {why}"));
+/// One entry for files and one for folders.
+fn keys() -> [String; 2] {
+    // Tests use a place that Explorer does not read.
+    let classes = std::env::var("PCSEND_CLASSES").unwrap_or(r"Software\Classes".into());
+    ["*", "Directory"].map(|kind| format!(r"{classes}\{kind}\shell\pcsend"))
+}
+
+fn command() -> Result<String> {
+    let exe = std::env::current_exe().context("cannot find pcsend.exe")?.with_file_name("pcsend-open.exe");
+    if !exe.is_file() {
+        return err(Kind::Setup, format!("{} is missing. Keep it in the same folder as pcsend.exe", exe.display()));
     }
-    Ok(String::from_utf8_lossy(&out.stdout).trim().into())
+    Ok(format!("\"{}\" \"%1\"", exe.display()))
 }
 
-/// True if the menu shows any paired PC.
+fn set(key: &str, name: &str, value: &str) -> Result<()> {
+    let (key, name, value) = (wide(key), wide(name), wide(value));
+    // SAFETY: all strings end with a zero and outlive the call, and the size is in bytes.
+    let code =
+        unsafe { RegSetKeyValueW(HKEY_CURRENT_USER, key.as_ptr(), name.as_ptr(), REG_SZ, value.as_ptr().cast(), value.len() as u32 * 2) };
+    if code == ERROR_SUCCESS { Ok(()) } else { Err(failed(code)) }
+}
+
+fn failed(code: u32) -> Error {
+    Error::new(Kind::Setup, format!("cannot change the right-click menu: {}", std::io::Error::from_raw_os_error(code as i32)))
+}
+
+fn get(key: &str) -> Option<String> {
+    let key = wide(key);
+    let mut text = vec![0u16; 2048];
+    let mut size = text.len() as u32 * 2;
+    // SAFETY: the buffer has the size that is given, and Windows ends the text with a zero.
+    let code =
+        unsafe { RegGetValueW(HKEY_CURRENT_USER, key.as_ptr(), null(), RRF_RT_REG_SZ, null_mut(), text.as_mut_ptr().cast(), &mut size) };
+    (code == ERROR_SUCCESS).then(|| String::from_utf16_lossy(&text[..(size as usize / 2).saturating_sub(1)]))
+}
+
+/// True if both entries start the pcsend in this folder. After moving it, they have to be added again.
 pub fn is_on() -> bool {
-    let folder = std::env::var_os("PCSEND_SENDTO").map(PathBuf::from);
-    let folder = folder.or_else(|| Some(PathBuf::from(std::env::var_os("APPDATA")?).join(r"Microsoft\Windows\SendTo")));
-    let files = folder.and_then(|f| std::fs::read_dir(f).ok());
-    files.into_iter().flatten().flatten().any(|e| e.file_name().to_string_lossy().ends_with(END))
+    command().is_ok_and(|c| keys().iter().all(|k| get(&format!(r"{k}\command")).as_ref() == Some(&c)))
 }
 
-pub fn add(config: &Config) -> Result<(Vec<String>, String)> {
-    let names: Vec<String> = config.peers()?.into_iter().map(|p| p.name).collect();
-    if names.is_empty() {
-        return err(Kind::NotPaired, "no paired PCs yet. Run `pcsend pair` first");
+pub fn add() -> Result<()> {
+    let command = command()?;
+    for key in keys() {
+        set(&key, "", TEXT)?;
+        // Otherwise Explorer hides it when more than 15 files are selected.
+        set(&key, "MultiSelectModel", "Player")?;
+        set(&format!(r"{key}\command"), "", &command)?;
     }
-    let folder = show(&names)?;
-    Ok((names, folder))
+    Ok(())
 }
 
-pub fn remove() -> Result<String> {
-    show(&[])
+pub fn remove() -> Result<()> {
+    for key in keys() {
+        let key = wide(&key);
+        // SAFETY: the string ends with a zero and outlives the call.
+        match unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, key.as_ptr()) } {
+            ERROR_SUCCESS | ERROR_FILE_NOT_FOUND => {}
+            code => return Err(failed(code)),
+        }
+    }
+    Ok(())
 }

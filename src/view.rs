@@ -128,6 +128,17 @@ pub fn draw(f: &mut Frame, app: &App) {
     let room = usize::from(area.height) - 5;
     let (body, keys) = match &app.screen {
         Screen::Home => home(app, width, room),
+        Screen::OldLogin => {
+            let mut t = vec![title("Remove the old background receiver?"), Line::default()];
+            t.extend(wrapped(
+                "An older pcsend still starts when you log in. It is not needed: pcsend now receives only while it is open.",
+                width,
+                Style::new(),
+            ));
+            t.push(Line::default());
+            t.extend(wrapped("Windows asks for admin approval.", width, DIM));
+            (t, keys(&[("Enter", "remove"), ("Esc", "not now")]))
+        }
         Screen::Pick(p) => pick(app, p, width, room),
         Screen::Sending(s) => sending(app, s, width),
         Screen::Done(o, time) => done(o, *time, width, room),
@@ -538,8 +549,8 @@ fn settings(app: &App, row: usize, busy: Option<&'static str>, width: usize) -> 
     let setup = app.setup.as_ref();
     let rows = [
         ("Save files to", dim(cut_start(&short(&app.inbox), width.saturating_sub(18)))),
-        ("Allow in the firewall", state(setup.map(|s| s.login), "set up", "not set up")),
-        ("Send to menu in Explorer", setup.map_or(dim("checking"), |s| if s.menu { "on".fg(Color::Green) } else { dim("off") })),
+        ("Allow in the firewall", state(setup.map(|s| s.firewall), "allowed", "not allowed")),
+        ("Right-click menu in Explorer", setup.map_or(dim("checking"), |s| if s.menu { "on".fg(Color::Green) } else { dim("off") })),
     ];
     for (i, (name, value)) in rows.into_iter().enumerate() {
         t.push(sides(marker(i == row), name, row_style(i == row), vec![value], width));
@@ -549,25 +560,17 @@ fn settings(app: &App, row: usize, busy: Option<&'static str>, width: usize) -> 
         t.extend([moving(app, width.min(46)), Line::default(), Line::from(b)]);
     } else {
         let help = match row {
-            1 => {
-                "Lets phones and other PCs reach this one while pcsend is open. For now it also starts the old background receiver at login. Windows asks for admin approval."
-            }
-            2 => "Shows connected PCs when you right-click a file and choose Send to. It works while pcsend is open.",
+            1 => "Lets phones and other PCs reach this one while pcsend is open. Windows asks for admin approval.",
+            2 => "Adds Send with pcsend when you right-click files or folders. On Windows 11 it is under Show more options.",
             _ => "The folder for everything that arrives, from phones and PCs.",
         };
         t.extend(wrapped(help, width, DIM));
         for w in setup.iter().flat_map(|s| &s.warnings) {
             t.push(Line::default());
-            t.extend(wrapped(&for_app(w), width, Style::new().fg(Color::Yellow)));
+            t.extend(wrapped(w, width, Style::new().fg(Color::Yellow)));
         }
     }
     (t, if busy.is_some() { keys(&[("Esc", "back")]) } else { keys(&[("Enter", "change"), ("o", "open folder"), ("Esc", "back")]) })
-}
-
-/// Warnings name a command. Here the same thing is a row in the list.
-fn for_app(warning: &str) -> String {
-    let here = "Choose Allow in the firewall above";
-    warning.replace("Run `pcsend receive --install` once", here).replace("Run `pcsend receive --install` again", here)
 }
 
 #[cfg(test)]
@@ -584,7 +587,7 @@ mod tests {
         let config = Config::at(home.into());
         for (id, name) in [("1", "laptop"), ("2", "living-room")] {
             let peer = Peer { id: id.into(), name: name.into(), fingerprint: String::new(), addresses: vec![] };
-            config.add_peer(peer).unwrap();
+            config.add_peer(peer);
         }
         let mut app = App::new(config, vec![], std::sync::mpsc::channel().0).unwrap();
         app.name = "desktop".into();
@@ -597,7 +600,7 @@ mod tests {
             arrival("holiday photos", true, 0, Duration::from_secs(130)),
             arrival("a very long name that goes on and on 日本語のファイル名 and still does not end here.pdf", false, 2_500_000, day),
         ]);
-        app.setup = Some(Setup { warnings: vec![], login: true, menu: false });
+        app.setup = Some(Setup { warnings: vec![], firewall: true, old_login: false, menu: false });
         app
     }
 
@@ -651,6 +654,7 @@ mod tests {
         };
         vec![
             ("home", Screen::Home),
+            ("old login", Screen::OldLogin),
             ("pick", Screen::Pick(picker)),
             ("folder", Screen::Pick(Picker::new("", Want::Folder, Some(files.into())))),
             ("pick nothing", Screen::Pick(typed)),

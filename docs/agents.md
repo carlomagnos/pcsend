@@ -18,11 +18,11 @@ Add `--json` to any command to get one JSON object on standard output:
 | `bytes_sent`, `seconds` | What actually travelled, and how long it took |
 | `via` | `lan` or `tailscale` |
 
-If the app is open, commands use it and the PCs connected there. Otherwise they use saved pairings, which will be removed.
+Commands use the open app. If it is closed they stop with exit code 4, and a person has to open pcsend and pair.
 
-`devices --json` lists paired PCs, and whether each one is `online`.
+`devices --json` lists connected PCs, and whether each one is `online`.
 
-`pair --json` is the exception to one object. It prints the code as a first JSON line, then the result. It pairs PCs only, since a phone stays connected only while a person keeps the program open.
+`pair --json` is the exception to one object. It prints the code as a first JSON line, then the result. Phones are paired in the app.
 
 | Exit code | Meaning | Run again? |
 |---|---|---|
@@ -30,7 +30,7 @@ If the app is open, commands use it and the PCs connected there. Otherwise they 
 | 1 | Internal error | No |
 | 2 | Wrong usage | No |
 | 3 | The other PC is offline | Later |
-| 4 | Not paired | After pairing |
+| 4 | pcsend is not open, or not paired | After opening it and pairing |
 | 5 | Cannot read a file here | After fixing it |
 | 6 | The other disk is full | After freeing space |
 | 7 | Data arrived damaged | Yes |
