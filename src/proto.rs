@@ -4,11 +4,9 @@ use crate::delta::Piece;
 use crate::error::Error;
 use crate::files::Hash;
 use crate::send::{Offer, Saved, SendPlan};
-use crate::text::Text;
 use serde::{Deserialize, Serialize};
 
-/// Goes up whenever the messages for files change. Both PCs need the same one.
-/// New messages go last, so the others still work with older versions.
+/// Goes up whenever messages change. Both PCs need the same one.
 pub const VERSION: u32 = 10;
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -18,7 +16,6 @@ pub enum Request {
     Send(Offer),
     /// This PC closes pcsend or disconnects, so the other one can forget it.
     Bye,
-    Text(Text),
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -29,7 +26,6 @@ pub enum Reply {
     SendPlan(SendPlan),
     Saved(Vec<Saved>),
     Failed(Error),
-    GotText,
 }
 
 #[derive(Debug, Serialize, Deserialize)]

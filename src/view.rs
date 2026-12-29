@@ -145,7 +145,6 @@ pub fn draw(f: &mut Frame, app: &App) {
         Screen::Failed { to, files, error } => failed(to, files, error, width),
         Screen::Pair(p) => pair(app, p, width, room),
         Screen::Settings { row, busy } => settings(app, *row, *busy, width),
-        Screen::Texts { row, top } => texts(app, *row, *top, width, room),
     };
     let line = |n: u16| Rect { y: area.y + n, height: 1, ..area };
     f.render_widget(sides("pcsend".fg(ACCENT).bold(), "", DIM, vec![dim(app.name.clone())], width), line(0));
@@ -221,7 +220,6 @@ fn home(app: &App, width: usize, room: usize) -> (Lines, Keys) {
             (None, _) if p.waiting > 0 => {
                 (OFF.fg(Color::Yellow), format!("open the page there to get {}", plural(p.waiting, "file")).into())
             }
-            (None, _) if p.texts > 0 => (OFF.fg(Color::Yellow), "open the page there to get the text".into()),
             (None, true) => (dim(OFF), dim("asleep, open the page there")),
             (None, false) => {
                 let count = |n: usize, what: &str| (n > 0).then(|| format!("{} {what}", plural(n, "file")));
@@ -250,11 +248,6 @@ fn home(app: &App, width: usize, room: usize) -> (Lines, Keys) {
         _ => vec![ON.fg(Color::Green), dim(" Ready to receive")].into(),
     };
     t.push(state);
-    if let Some(new) = app.texts.first() {
-        let more = if app.texts.len() > 1 { format!("{} texts   ", app.texts.len()) } else { String::new() };
-        let from = dim(format!("{more}{}  {:>12}", cut(&new.from, 20), ago(new.when)));
-        t.push(sides("“ ".fg(ACCENT).bold(), &new.text.first_line(), Style::new(), vec![from], width));
-    }
     let left = room.saturating_sub(t.len());
     match app.arrivals.as_deref() {
         Some([]) => t.push(Line::styled("  Files that arrive appear here", DIM)),
@@ -266,54 +259,11 @@ fn home(app: &App, width: usize, room: usize) -> (Lines, Keys) {
     }
     let enter = if pair { "pair" } else { "send" };
     let last = if app.files.is_empty() { ("q", "quit") } else { ("Esc", "cancel") };
-    let mut k = keys(&[("Enter", enter)]);
-    if !app.texts.is_empty() {
-        k.extend(keys(&[("c", "copy"), ("t", "texts")]));
-    }
-    if !pair || app.last_row() == 1 {
-        k.extend(keys(&[("v", "send text")]));
-    }
-    k.extend(keys(&[("s", "settings")]));
+    let mut k = keys(&[("Enter", enter), ("o", "open folder"), ("s", "settings")]);
     if !pair {
         k.extend(keys(&[("p", "pair"), ("x", "disconnect")]));
     }
-    k.extend(keys(&[("o", "open folder")]));
     k.push((last.0, last.1.into()));
-    (t, k)
-}
-
-/// The list, and below it the selected text as it is.
-fn texts(app: &App, row: usize, top: usize, width: usize, room: usize) -> (Lines, Keys) {
-    let mut t = vec![title("Texts"), Line::default()];
-    let rows = app.texts.len().min((room / 3).max(2));
-    let first = (row + 1).saturating_sub(rows);
-    for (i, got) in app.texts.iter().enumerate().skip(first).take(rows) {
-        let from = dim(format!("{}  {:>12}", cut(&got.from, 20), ago(got.when)));
-        t.push(sides(marker(i == row), &got.text.first_line(), row_style(i == row), vec![from], width));
-    }
-    t.push(Line::default());
-    let left = room.saturating_sub(t.len() + 1).max(1);
-    app.page.set(left);
-    if let Some(got) = app.texts.get(row) {
-        let count = got.text.plain.lines().count();
-        let top = top.min(count.saturating_sub(left));
-        for line in got.text.plain.lines().skip(top).take(left) {
-            // A terminal would act on some characters, and cannot show tabs.
-            let clean = line.chars().take(1000).collect::<String>().replace('\t', "    ").replace(char::is_control, "");
-            t.push(Line::from(cut(&clean, width)));
-        }
-        t.resize(room.saturating_sub(1), Line::default());
-        let mut about = if got.text.html.is_some() { "With formatting".to_string() } else { "Plain text".to_string() };
-        if count > left {
-            about += &format!(", lines {} to {} of {count}", top + 1, top + left);
-        }
-        t.push(Line::styled(about, DIM));
-    }
-    let mut k = keys(&[("Enter", "copy"), ("s", "save as .md"), ("x", "remove")]);
-    if app.page.get() < app.texts.get(row).map_or(0, |g| g.text.plain.lines().count()) {
-        k.extend(keys(&[("PgDn", "more")]));
-    }
-    k.extend(keys(&[("Esc", "back")]));
     (t, k)
 }
 
@@ -651,10 +601,6 @@ mod tests {
             arrival("a very long name that goes on and on 日本語のファイル名 and still does not end here.pdf", false, 2_500_000, day),
         ]);
         app.setup = Some(Setup { warnings: vec![], firewall: true, old_login: false, menu: false });
-        let long = (1..60).map(|i| format!("• line {i}\twith a \x1b[31mtab 日本語")).collect::<Vec<_>>().join("\n");
-        app.config.add_text("iPhone", crate::text::Text::new(long, Some("<ul></ul>".into())));
-        app.config.add_text("living-room", crate::text::Text::new("\n  Buy milk\n    and bread".into(), None));
-        app.texts = app.config.texts();
         app
     }
 
@@ -736,7 +682,6 @@ mod tests {
             ("pair busy", pair("771204", "192.168.1.30", true, None)),
             ("pair wrong", pair("", "", false, Some("No other PC is showing a code. If one is, press Tab and type its IP address"))),
             ("settings", Screen::Settings { row: 1, busy: None }),
-            ("texts", Screen::Texts { row: 1, top: 0 }),
             ("settings busy", Screen::Settings { row: 0, busy: Some("Starting") }),
         ]
     }
@@ -777,20 +722,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut a = app(dir.path());
         let shown = text(&a, 80, 24);
-        for part in [
-            "2 texts   living-room",
-            "“ Buy milk",
-            "c copy",
-            "v send text",
-            "p pair",
-            "laptop",
-            "online, local network",
-            "offline",
-            "Ready to receive",
-            "holiday photos",
-            "2 min ago",
-            "1 day ago",
-        ] {
+        for part in ["laptop", "online, local network", "offline", "Ready to receive", "holiday photos", "2 min ago", "1 day ago"] {
             assert!(shown.contains(part), "{part}:\n{shown}");
         }
         a.deaf = Some("no port".into());
@@ -811,15 +743,8 @@ mod tests {
     fn phones_show_what_arrives() {
         let dir = tempfile::tempdir().unwrap();
         let mut a = app(dir.path());
-        let phone = |name: &str, away, arrived, now| crate::phone::View {
-            name: name.into(),
-            away,
-            arrived,
-            sent: arrived,
-            waiting: 0,
-            texts: 0,
-            now,
-        };
+        let phone =
+            |name: &str, away, arrived, now| crate::phone::View { name: name.into(), away, arrived, sent: arrived, waiting: 0, now };
         a.phones = vec![
             phone("iPhone", false, 3, Some(("IMG_2042.mov".into(), 62, Some(9_500_000)))),
             phone("iPhone 2", true, 0, Some(("IMG_1.mov".into(), 40, None))),

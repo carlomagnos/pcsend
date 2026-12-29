@@ -10,8 +10,7 @@ use crate::error::{Error, Kind, Result, err};
 use crate::look::{self, Meter};
 use crate::picker::{Pick, Picker, Want};
 use crate::send::Outcome;
-use crate::text::{self, Got, Text};
-use crate::{clip, menu, net, old, pair, phone, send, service, staging, view};
+use crate::{menu, net, old, pair, phone, send, service, staging, view};
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -72,9 +71,6 @@ pub enum Msg {
     Phone(String),
     /// Chosen in Explorer.
     Files(Vec<PathBuf>),
-    /// Text for this phone, and what to add when saying so.
-    ForPhone(String, Text, &'static str),
-    Said(Result<String>),
     Changed(Result<&'static str>),
 }
 
@@ -127,12 +123,6 @@ pub enum Screen {
         row: usize,
         busy: Option<&'static str>,
     },
-    /// Texts that arrived.
-    Texts {
-        row: usize,
-        /// Lines of the text that are above the window.
-        top: usize,
-    },
 }
 
 pub struct App {
@@ -153,8 +143,6 @@ pub struct App {
     door: Option<Door>,
     pub arriving: bool,
     pub arrivals: Option<Vec<Arrival>>,
-    /// Texts that arrived, the newest first.
-    pub texts: Vec<Arc<Got>>,
     pub setup: Option<Setup>,
     pub notice: Option<(Tone, String, Instant)>,
     pub start: Instant,
@@ -197,7 +185,6 @@ impl App {
             door: None,
             arriving: false,
             arrivals: None,
-            texts: vec![],
             setup: None,
             notice: None,
             start: Instant::now(),
@@ -276,74 +263,6 @@ impl App {
         }
     }
 
-    fn see_texts(&mut self) {
-        let newest = |t: &[Arc<Got>]| t.first().map_or(0, |t| t.id);
-        let before = newest(&self.texts);
-        self.texts = self.config.texts();
-        if newest(&self.texts) > before {
-            let from = self.texts[0].from.clone();
-            // The one that was selected stays selected.
-            let new = self.texts.iter().take_while(|t| t.id > before).count();
-            let on_home = matches!(self.screen, Screen::Home);
-            if let Screen::Texts { row, .. } = &mut self.screen {
-                *row = (*row + new).min(self.texts.len() - 1);
-            }
-            self.say(Tone::Good, format!("Text from {from}{}", if on_home { ". Press c to copy it" } else { " arrived" }));
-        }
-    }
-
-    fn copy(&mut self, row: usize) {
-        let Some(got) = self.texts.get(row).cloned() else { return };
-        self.spawn(move |_, tx| {
-            let done = clip::write(&got.text);
-            let _ = tx.send(Msg::Said(done.map(|_| "Copied. Paste it anywhere".into())));
-        });
-    }
-
-    fn save_text(&mut self, row: usize) {
-        let Some(got) = self.texts.get(row) else { return };
-        match text::save(&self.config, got) {
-            Ok(path) => {
-                self.arrivals = Some(arrivals(&self.config, &self.inbox));
-                self.say(Tone::Good, format!("Saved as {}", path.file_name().unwrap_or_default().to_string_lossy()));
-            }
-            Err(e) => self.say(Tone::Bad, e.message),
-        }
-    }
-
-    /// Sends what was copied to the device in this row. With `typed`, only if that is what was pasted.
-    fn send_copied(&mut self, typed: Option<String>) {
-        // With one device there is nothing to choose.
-        let row = if self.last_row() == 1 { 0 } else { self.row };
-        let phone = self.phone(row).map(|p| p.name.clone());
-        let Some(to) = phone.clone().or_else(|| self.pcs.get(row).map(|p| p.peer.name.clone())) else {
-            self.say(Tone::Plain, "Choose the device that should get the text first");
-            return;
-        };
-        self.say(Tone::Plain, format!("Sending text to {to}"));
-        self.spawn(move |config, tx| {
-            let work = || {
-                let text = clip::read()?;
-                if typed.is_some_and(|t| !was_pasted(&t, &text.plain)) {
-                    return err(Kind::Usage, "To send text, copy it and press v");
-                }
-                let had = text.html.is_some();
-                let text = text.fit()?;
-                let how = if had && text.html.is_none() { ", without formatting because it was too large" } else { "" };
-                if phone.is_some() {
-                    return Ok(Msg::ForPhone(to.clone(), text, how));
-                }
-                text::send(config, &text, &to, None).map(|_| Msg::Said(Ok(format!("Text sent to {to}{how}"))))
-            };
-            let _ = tx.send(work().unwrap_or_else(|e| Msg::Said(Err(e))));
-        });
-    }
-
-    /// Many letters at once are text that was pasted, not keys. As keys they could close pcsend.
-    fn pasted(&mut self, typed: String) {
-        self.send_copied(Some(typed));
-    }
-
     fn see_phones(&mut self) {
         self.phones = self.server.as_ref().map(phone::Phones::list).unwrap_or_default();
         self.row = self.row.min(self.last_row());
@@ -365,7 +284,6 @@ impl App {
         }
         self.see_phones();
         self.see_pcs();
-        self.see_texts();
         self.sure &= self.unfinished().is_some();
         let idle = matches!(self.screen, Screen::Home | Screen::Pick(_));
         if idle && self.checked.is_none_or(|t| t.elapsed() > Duration::from_secs(20)) {
@@ -482,13 +400,6 @@ impl App {
                 }
                 self.say(Tone::Good, format!("{name} connected. Press Enter to send to it, or send from it"));
             }
-            Msg::ForPhone(name, text, how) => match self.server.as_ref().map(|s| s.offer_text(&name, text)) {
-                Some(Ok(())) => self.say(Tone::Good, format!("Text sent to {name}{how}. Press Copy there")),
-                Some(Err(e)) => self.say(Tone::Bad, e.message),
-                None => {}
-            },
-            Msg::Said(Ok(text)) => self.say(Tone::Good, text),
-            Msg::Said(Err(e)) => self.say(Tone::Bad, e.message),
             Msg::Changed(result) => {
                 if let Screen::Settings { busy, .. } = &mut self.screen {
                     *busy = None;
@@ -526,8 +437,7 @@ impl App {
 
     /// What closing would stop.
     fn unfinished(&self) -> Option<String> {
-        let phone =
-            self.phones.iter().find(|p| p.now.is_some() || p.waiting > 0 || p.texts > 0).map(|p| format!("{} is not finished", p.name));
+        let phone = self.phones.iter().find(|p| p.now.is_some() || p.waiting > 0).map(|p| format!("{} is not finished", p.name));
         let arriving = || self.arriving.then(|| "Something is still arriving".to_string());
         let command = || self.door.as_ref().is_some_and(Door::working).then(|| "A command is still using pcsend".to_string());
         phone.or_else(arriving).or_else(command)
@@ -722,9 +632,6 @@ impl App {
                 match k.code {
                     KeyCode::Enter => self.choose(),
                     KeyCode::Char('p') => self.pair(),
-                    KeyCode::Char('v') => self.send_copied(None),
-                    KeyCode::Char('c') => self.copy(0),
-                    KeyCode::Char('t') if !self.texts.is_empty() => self.screen = Screen::Texts { row: 0, top: 0 },
                     KeyCode::Char('o') => self.open_inbox(),
                     KeyCode::Char('s') => self.screen = Screen::Settings { row: 0, busy: None },
                     KeyCode::Char('x') | KeyCode::Delete => {
@@ -814,32 +721,6 @@ impl App {
                 KeyCode::Enter => p.at_address = false,
                 _ => {}
             },
-            Screen::Texts { row, top } => {
-                let before = *row;
-                *row = step(*row, self.texts.len().max(1));
-                if *row != before {
-                    *top = 0;
-                }
-                let at = *row;
-                match k.code {
-                    KeyCode::PageDown => *top += self.page.get(),
-                    KeyCode::PageUp => *top = top.saturating_sub(self.page.get()),
-                    KeyCode::Char('c') | KeyCode::Enter => self.copy(at),
-                    KeyCode::Char('s') => self.save_text(at),
-                    KeyCode::Char('x') | KeyCode::Delete => {
-                        if let Some(t) = self.texts.get(at) {
-                            self.config.remove_text(t.id);
-                            self.texts.remove(at);
-                        }
-                        self.screen = match self.texts.len() {
-                            0 => Screen::Home,
-                            n => Screen::Texts { row: at.min(n - 1), top: 0 },
-                        };
-                    }
-                    KeyCode::Esc => self.screen = Screen::Home,
-                    _ => {}
-                }
-            }
             Screen::Settings { row, busy } => {
                 *row = step(*row, 3);
                 let row = *row;
@@ -865,23 +746,15 @@ impl App {
     }
 }
 
-/// Terminals leave out or change line ends and spaces when they paste.
-fn was_pasted(typed: &str, copied: &str) -> bool {
-    let bare = |s: &str| s.chars().filter(|c| !c.is_whitespace() && !c.is_control()).collect::<String>();
-    let typed = bare(typed);
-    !typed.is_empty() && bare(copied).starts_with(&typed)
-}
-
-/// The letters of a paste, if these keys are one.
-fn paste(keys: &[KeyEvent]) -> Option<String> {
+/// True if these keys are something that was pasted. Terminals type it, and as keys it could close pcsend.
+fn is_paste(keys: &[KeyEvent]) -> bool {
     let letter = |k: &KeyEvent| match k.code {
         KeyCode::Char(c) if k.kind == KeyEventKind::Press && !k.modifiers.contains(KeyModifiers::CONTROL) => Some(c),
         _ => None,
     };
-    let text: String = keys.iter().filter_map(letter).collect();
-    let first = text.chars().next()?;
+    let letters: Vec<char> = keys.iter().filter_map(letter).collect();
     // A held key repeats one letter.
-    (text.chars().count() > 3 && text.chars().any(|c| c != first)).then_some(text)
+    letters.len() > 3 && letters.iter().any(|c| *c != letters[0])
 }
 
 /// Where the person is, unless the program was started from its own folder.
@@ -967,26 +840,22 @@ fn show(terminal: &mut ratatui::DefaultTerminal, app: &mut App, rx: &Receiver<Ms
                     continue;
                 }
                 Event::Key(k) => app.key(k),
-                Event::Paste(t) => match &mut app.screen {
-                    Screen::Pick(p) => p.paste(&t),
-                    Screen::Home => app.pasted(t),
-                    _ => {}
-                },
+                Event::Paste(t) => {
+                    if let Screen::Pick(p) = &mut app.screen {
+                        p.paste(&t);
+                    }
+                }
                 _ => {}
             }
             wait = Duration::ZERO;
         }
         if !keys.is_empty() {
-            let now = Instant::now();
-            let more = pasting.take().filter(|t: &Instant| now.duration_since(*t) < Duration::from_millis(300));
-            match paste(&keys) {
-                // The rest of a long paste.
-                _ if more.is_some() => pasting = Some(now),
-                Some(text) => {
-                    pasting = Some(now);
-                    app.pasted(text);
-                }
-                None => keys.into_iter().for_each(|k| app.key(k)),
+            let more = pasting.take().is_some_and(|t: Instant| t.elapsed() < Duration::from_millis(300));
+            if more || is_paste(&keys) {
+                pasting = Some(Instant::now());
+                app.say(Tone::Plain, "To send something, choose a device first");
+            } else {
+                keys.into_iter().for_each(|k| app.key(k));
             }
             wait = Duration::ZERO;
         }
@@ -1114,15 +983,8 @@ mod tests {
     #[test]
     fn closing_while_a_phone_sends_asks_once() {
         let (_dir, mut a) = app(&[]);
-        a.phones = vec![phone::View {
-            name: "iPhone".into(),
-            away: false,
-            arrived: 0,
-            sent: 0,
-            waiting: 0,
-            texts: 0,
-            now: Some(("a.mov".into(), 5, None)),
-        }];
+        a.phones =
+            vec![phone::View { name: "iPhone".into(), away: false, arrived: 0, sent: 0, waiting: 0, now: Some(("a.mov".into(), 5, None)) }];
         press(&mut a, &[KeyCode::Char('q')]);
         assert!(!a.quit && a.notice.is_some());
         press(&mut a, &[KeyCode::Char('q')]);
@@ -1146,39 +1008,15 @@ mod tests {
     }
 
     #[test]
-    fn texts_are_shown_saved_and_removed() {
-        let (dir, mut a) = app(&[]);
-        a.inbox = dir.path().join("in");
-        a.config.save_settings(&config::Settings { inbox: Some(a.inbox.clone()), ..Default::default() }).unwrap();
-        press(&mut a, &[KeyCode::Char('t')]);
-        assert!(matches!(a.screen, Screen::Home), "nothing to show");
-        a.config.add_text("iPhone", Text::new("one".into(), None));
-        a.see_texts();
-        assert_eq!(a.notice.as_ref().unwrap().1, "Text from iPhone. Press c to copy it");
-        press(&mut a, &[KeyCode::Char('t')]);
-        // The one being read stays selected.
-        a.config.add_text("laptop", Text::new("two".into(), None));
-        a.see_texts();
-        assert!(matches!(a.screen, Screen::Texts { row: 1, .. }));
-        press(&mut a, &[KeyCode::Char('s'), KeyCode::Char('x')]);
-        assert_eq!(std::fs::read_to_string(a.inbox.join("Text from iPhone.md")).unwrap(), "one");
-        assert!(a.texts.len() == 1 && a.config.texts()[0].from == "laptop");
-        press(&mut a, &[KeyCode::Char('x')]);
-        assert!(matches!(a.screen, Screen::Home) && a.config.texts().is_empty());
-    }
-
-    #[test]
     fn pasted_letters_are_not_commands() {
         let keys = |s: &str| s.chars().map(|c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE)).collect::<Vec<_>>();
-        assert_eq!(paste(&keys("quit x")).as_deref(), Some("quit x"));
-        assert!(paste(&keys("qqqqqq")).is_none() && paste(&keys("pq")).is_none());
-        assert!(was_pasted("- one- two", "- one\n- two\nthree") && !was_pasted(r"C:\file", "secret") && !was_pasted(" ", "x"));
+        assert!(is_paste(&keys("quit x")) && !is_paste(&keys("qqqqqq")) && !is_paste(&keys("pq")) && !is_paste(&[]));
     }
 
     #[test]
     fn phones_are_in_the_list() {
         let (_dir, mut a) = app(&[]);
-        a.phones = vec![phone::View { name: "iPhone".into(), away: false, arrived: 0, sent: 0, waiting: 0, texts: 0, now: None }];
+        a.phones = vec![phone::View { name: "iPhone".into(), away: false, arrived: 0, sent: 0, waiting: 0, now: None }];
         press(&mut a, &[KeyCode::Down, KeyCode::Enter]);
         assert!(matches!(&a.screen, Screen::Pick(p) if p.to == "iPhone" && p.want == Want::Files));
         press(&mut a, &[KeyCode::Esc, KeyCode::Down, KeyCode::Down]);

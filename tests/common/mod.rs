@@ -44,8 +44,6 @@ pub struct Pc {
     open: Option<Child>,
     /// Files that were chosen in Explorer.
     pub chosen: Arc<Mutex<Vec<String>>>,
-    /// Texts that arrived, as it prints them.
-    pub texts: Arc<Mutex<Vec<Value>>>,
 }
 
 pub struct Ran {
@@ -72,16 +70,8 @@ impl Pc {
     pub fn new(name: &str) -> Pc {
         let dir = tempfile::Builder::new().prefix("pcsend-test-").tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("files")).unwrap();
-        let pc = Pc {
-            name: name.into(),
-            dir,
-            port: next_port(),
-            pair_port: next_port(),
-            seconds: "60",
-            open: None,
-            chosen: Arc::default(),
-            texts: Arc::default(),
-        };
+        let pc =
+            Pc { name: name.into(), dir, port: next_port(), pair_port: next_port(), seconds: "60", open: None, chosen: Arc::default() };
         std::fs::create_dir_all(pc.home()).unwrap();
         let settings = serde_json::json!({"name": name, "port": pc.port});
         std::fs::write(pc.home().join("settings.json"), settings.to_string()).unwrap();
@@ -146,13 +136,10 @@ impl Pc {
         let mut child = self.command(self.dir.path(), &["hold"]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
         let mut out = BufReader::new(child.stdout.take().unwrap()).lines().map_while(Result::ok);
         assert_eq!(out.next().as_deref(), Some(r#"{"ready":true}"#), "{} did not open", self.name);
-        let (chosen, texts) = (self.chosen.clone(), self.texts.clone());
+        let chosen = self.chosen.clone();
         std::thread::spawn(move || {
             for line in out {
                 let v: Value = serde_json::from_str(&line).unwrap_or_default();
-                if v["text"].is_string() {
-                    texts.lock().unwrap().push(v.clone());
-                }
                 let files = v["files"].as_array().cloned().unwrap_or_default();
                 chosen.lock().unwrap().extend(files.iter().filter_map(|f| Some(f.as_str()?.to_string())));
             }

@@ -5,7 +5,6 @@
 use crate::config::{Config, Peer, random_hex, write_atomic};
 use crate::error::{Context, Error, Kind, Result, err};
 use crate::send::Outcome;
-use crate::text::{self, Text};
 use crate::{net, pair, send};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::fs::File;
@@ -50,11 +49,6 @@ pub enum Call {
         address: Option<String>,
         with: Option<String>,
     },
-    Text {
-        text: Text,
-        to: String,
-        address: Option<String>,
-    },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -69,8 +63,6 @@ pub enum Answer {
     Peer(Peer),
     Opened,
     Failed(Error),
-    /// The PC that got the text, and how it was reached.
-    TextSent(String, String),
 }
 
 fn write(pipe: &mut File, m: &impl Serialize) -> Result<()> {
@@ -255,10 +247,6 @@ fn act(config: &Config, call: Call, pipe: &mut File, on_files: &OnFiles) -> Resu
                 first && write(pipe, &Answer::Left(left)).is_ok()
             })?;
             Answer::Peer(peer)
-        }
-        Call::Text { text, to, address } => {
-            let (device, via) = text::send(config, &text, &to, address.as_deref())?;
-            Answer::TextSent(device, via)
         }
         Call::Join { code, address, with } => Answer::Peer(pair::join(config, &code, address.as_deref(), with.as_deref())?),
     })

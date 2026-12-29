@@ -2,7 +2,7 @@
 
 # pcsend
 
-Send files and text between your phone and your PC, and between your Windows PCs, over your local network or Tailscale. No cloud, no account, no size limit.
+Send files between your phone and your PC, and between your Windows PCs, over your local network or Tailscale. No cloud, no account, no size limit.
 
 ```console
 > pcsend send photo.jpg laptop
@@ -12,7 +12,6 @@ Sent 1 file (2.5 MB) to laptop over lan in 0.1 s.
 
 - **No clicking accept.** Files go straight to the other PC's inbox. Nothing there is ever replaced.
 - **Fast.** Files that are already there are not sent again. If a large file changed, only the changed parts are sent.
-- **Text keeps its format.** Bullets, bold, links and tables arrive as you copied them, ready to paste.
 - **No app on the phone.** Scan a QR code and choose photos or files.
 - **Private.** Everything you send is encrypted, and only phones and PCs you paired can send. Pairing ends when pcsend closes.
 - **Reliable.** Every file is checked on arrival, and interrupted transfers continue where they stopped.
@@ -49,17 +48,6 @@ The keys you can use are always at the bottom. `send photo.jpg`, without a PC, o
 
 In settings, turn on **Right-click menu in Explorer**. Then right-click files or folders and choose **Send with pcsend**. On Windows 11 it is under **Show more options**. The app opens with them already chosen.
 
-## Text
-
-- **From a PC:** copy the text, open pcsend, choose the device and press `v`.
-- **From a phone:** press **Text** on the page, paste and press **Send**.
-- **On the PC that gets it:** press `c` to copy it, then paste it anywhere. Your clipboard does not change before that.
-- **On the phone that gets it:** press **Copy**.
-
-Apps that show formatting, such as Word, Gmail or Notes, paste it with its bullets, bold and links. Terminals and code editors paste the plain text, with every space and line break. pcsend sends up to 2 MB of text. Pictures inside it are left out.
-
-Texts stay in memory and are gone when pcsend closes. To keep one, press `t` and then `s`. It is saved as a Markdown file (`.md`) where your files arrive. Markdown has headings, lists, bold and links, but no colors or fonts.
-
 ## Phones
 
 1. In the app, press `p`. It shows a code, a QR code and a link.
@@ -77,8 +65,6 @@ Commands use the open app, so open pcsend and pair first.
 ```powershell
 send photo.jpg laptop
 send report.pdf D:\videos laptop    # several files and folders
-pcsend text "see you at 5" laptop   # text, ready to paste there
-Get-Clipboard -Raw | pcsend text - laptop
 pcsend devices                      # connected PCs, and which are online
 pcsend pair                         # show a code, or enter one: pcsend pair 482913
 pcsend firewall --status            # does something block other devices?

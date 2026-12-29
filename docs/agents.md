@@ -20,8 +20,6 @@ Add `--json` to any command to get one JSON object on standard output:
 
 Commands use the open app. If it is closed they stop with exit code 4, and a person has to open pcsend and pair.
 
-`text <text> <device> --json` sends plain text, which a person there can copy with one key. It gives `device`, `via` and `bytes`. With `-` as the text, it reads UTF-8 from standard input. Text is not saved as a file, so use `send` for anything that has to stay.
-
 `devices --json` lists connected PCs, and whether each one is `online`.
 
 `pair --json` is the exception to one object. It prints the code as a first JSON line, then the result. Phones are paired in the app.

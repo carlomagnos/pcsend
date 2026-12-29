@@ -1,5 +1,5 @@
 "use strict";
-const LONGEST = 2_000_000, PIECE = 2 * 1024 * 1024, AT_ONCE = 3, HEAD = 20, TAG = 16;
+const PIECE = 2 * 1024 * 1024, AT_ONCE = 3, HEAD = 20, TAG = 16;
 const $ = (id) => document.getElementById(id);
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 let rust, session;
@@ -167,15 +167,14 @@ function status() {
   } else if (items.length) {
     title = failed ? `${failed} not sent` : now.length === 1 ? "Sent" : `All ${now.length} sent`;
     note = failed ? (done ? `The other ${done === 1 ? "one" : done} arrived. Try again below.` : "Try again below.")
-      : unsaved ? "Save the files from the PC before you close this page." : now.every((i) => i.words) ? "Press c in pcsend on the PC to copy it." : `${size(total)}. You can close this page.`;
+      : unsaved ? "Save the files from the PC before you close this page." : `${size(total)}. You can close this page.`;
     if ($("heard").dataset.said !== title) $("heard").textContent = $("heard").dataset.said = title;
   } else if (!$("from").hidden) {
-    const textOnly = [...got.values()].every((g) => g.words);
-    title = textOnly ? "Text for you" : "Files for you";
-    note = unsaved ? "They stay only on this page until you save them." : textOnly ? "Press Copy, then paste it anywhere." : "You can close this page.";
+    title = "Files for you";
+    note = unsaved ? "They stay only on this page until you save them." : "You can close this page.";
   } else {
     title = `Send to ${NAME}`;
-    note = offline ? "Is pcsend still open on the PC?" : "Files and text go straight to the PC. What the PC sends you appears here.";
+    note = offline ? "Is pcsend still open on the PC?" : "Files go straight to the PC. What the PC sends you appears here.";
   }
   if ($("title").textContent !== title) $("title").textContent = title;
   if ($("note").textContent !== note) $("note").textContent = note;
@@ -199,10 +198,10 @@ function draw(item) {
 }
 
 /** A line in one of the lists. Its picture is the kind of file until there is a real one. */
-function row(name, kind) {
+function row(name) {
   const li = make("li", "row waiting"), thumb = make("span", "thumb", li), what = make("span", "what", li), end = make("span", "end", li), dot = name.lastIndexOf(".");
   thumb.ariaHidden = "true";
-  thumb.textContent = kind ?? (dot > 0 && name.length - dot < 6 ? name.slice(dot + 1).toUpperCase() : "FILE");
+  thumb.textContent = dot > 0 && name.length - dot < 6 ? name.slice(dot + 1).toUpperCase() : "FILE";
   make("b", "", what).textContent = name;
   end.innerHTML = '<svg class="state" viewBox="0 0 28 28" aria-hidden="true"><circle cx="14" cy="14" r="12"/><circle class="arc" cx="14" cy="14" r="12" pathLength="100"/><path d="M8.5 14.5l3.8 3.8 7.4-8"/></svg>';
   return { li, thumb, end, text: make("span", "", what) };
@@ -216,9 +215,8 @@ function button(item, text, label) {
   return b;
 }
 
-/** `words` is text to send, as { plain, html } in bytes. */
-function add(file, words) {
-  const item = { file, words, ...row(file.name, words && "TEXT"), sent: 0, state: "waiting" };
+function add(file) {
+  const item = { file, ...row(file.name), sent: 0, state: "waiting" };
   $("list").append(item.li);
   items.push(item);
   return item;
@@ -235,7 +233,7 @@ function picture(item, source, width, height) {
 
 /** One preview at a time, since phones have little memory. Without one, the name is shown. */
 async function preview(item) {
-  const type = item.file.type?.split("/")[0];
+  const type = item.file.type.split("/")[0];
   if (type !== "image" && type !== "video") return;
   const url = URL.createObjectURL(item.file), e = document.createElement(type === "image" ? "img" : "video");
   const loaded = new Promise((ok, no) => {
@@ -256,10 +254,10 @@ async function preview(item) {
 }
 
 let previews = Promise.resolve();
-function choose(list, words) {
+function choose(list) {
   if (!running) items.forEach((i) => { i.old = i.state !== "waiting"; });
   $("heard").dataset.said = "";
-  for (const file of list) { const item = add(file, words); draw(item); previews = previews.then(() => preview(item)); }
+  for (const file of list) { const item = add(file); draw(item); previews = previews.then(() => preview(item)); }
   run();
 }
 
@@ -277,14 +275,6 @@ async function upload(item) {
   new DataView(time.buffer).setBigUint64(0, BigInt(Math.max(0, file.lastModified || Date.now())), true);
   item.state = "sending"; item.sent = 0;
   draw(item);
-  if (item.words) {
-    const { plain, html } = item.words;
-    await say(numbers(6, id, plain.length), plain, html);
-    progress(item, file.size);
-    item.state = "done";
-    draw(item);
-    return;
-  }
   await say(numbers(1, id, file.size), time, new TextEncoder().encode(file.name));
   let next = 0, failed;
   const worker = async () => {
@@ -331,7 +321,7 @@ function gone(e) {
   if (!session) return;
   session = undefined; offline = false; number = 0;
   // Numbers start again. What arrived stays, so it can still be saved.
-  got.forEach((g) => g.url || g.kept || g.li.remove());
+  got.forEach((g) => g.url || g.li.remove());
   got = new Map();
   $("from").hidden = !$("got").children.length;
   show(true);
@@ -344,137 +334,6 @@ addEventListener("dragleave", () => $("send").classList.remove("drop"));
 addEventListener("drop", (e) => { e.preventDefault(); $("send").classList.remove("drop"); if (session) choose(e.dataTransfer.files); });
 addEventListener("beforeunload", (e) => { if (running || [...got.values()].some((g) => g.url && !g.saved)) e.preventDefault(); });
 
-// ---- Text
-
-const box = $("box"), bytes = (s) => new TextEncoder().encode(s);
-/** What was pasted, exactly as it was copied. Changing it afterwards uses what the box has instead. */
-let pasted;
-
-const BLOCKS = /^(P|DIV|H[1-6]|UL|OL|LI|TR|TABLE|BLOCKQUOTE|PRE|HR|SECTION|ARTICLE)$/;
-/** The text in the box as plain text, with its line breaks and list signs. */
-function plainOf(root) {
-  let out = "";
-  const line = () => { if (out && !out.endsWith("\n")) out += "\n"; };
-  const walk = (node, depth, pre) => {
-    if (node.nodeType === Node.TEXT_NODE) {
-      let t = pre ? node.data : node.data.replace(/[ \t\r\n]+/g, " ");
-      if (!pre && (!out || /[\n ]$/.test(out))) t = t.replace(/^ /, "");
-      out += t;
-      return;
-    }
-    if (node.nodeType !== Node.ELEMENT_NODE || /^(STYLE|SCRIPT|TITLE)$/.test(node.tagName)) return;
-    const tag = node.tagName, block = node !== root && BLOCKS.test(tag), list = tag === "UL" || tag === "OL";
-    if (tag === "BR") { out += "\n"; return; }
-    if (block) line();
-    if (tag === "LI") {
-      const all = [...node.parentNode.children].filter((c) => c.tagName === "LI");
-      out += "  ".repeat(Math.max(0, depth - 1)) + (node.parentNode.tagName === "OL" ? `${all.indexOf(node) + (node.parentNode.start || 1)}. ` : "• ");
-    }
-    if ((tag === "TD" || tag === "TH") && node.previousElementSibling) out += "\t";
-    for (const c of node.childNodes) walk(c, depth + (list ? 1 : 0), pre || tag === "PRE");
-    if (block) line();
-  };
-  walk(root, 0, false);
-  return out.replace(/\u00a0/g, " ").replace(/\n$/, "");
-}
-
-/** The box as { plain, html }. Without any formatting there is no HTML. */
-function written() {
-  if (pasted) return pasted;
-  const rich = box.querySelector("b, strong, i, em, u, s, a, ul, ol, h1, h2, h3, h4, h5, h6, table, pre, code, blockquote, [style]");
-  return { plain: plainOf(box), html: rich ? box.innerHTML : "" };
-}
-
-function typed() {
-  const none = !plainOf(box).trim();
-  // Something empty can stay behind when everything is deleted.
-  box.classList.toggle("none", none && !box.querySelector("li, img, table"));
-  $("sendtext").disabled = none;
-  $("long").hidden = true;
-}
-
-box.addEventListener("paste", (e) => {
-  const d = e.clipboardData, plain = d.getData("text/plain"), html = d.getData("text/html");
-  pasted = !plainOf(box).trim() && (plain || html) ? { plain, html } : undefined;
-});
-box.addEventListener("input", (e) => { if (e.inputType !== "insertFromPaste") pasted = undefined; typed(); });
-// Dropped files belong to the page, not in the text.
-box.addEventListener("drop", (e) => { if (e.dataTransfer.files.length) e.preventDefault(); });
-
-$("write").onclick = () => { $("compose").showModal(); box.focus(); };
-$("cancel").onclick = () => $("compose").close();
-$("sendtext").onclick = () => {
-  const { plain, html } = written(), words = { plain: bytes(plain), html: bytes(html) };
-  if (words.plain.length > LONGEST) { $("long").hidden = false; return; }
-  if (words.plain.length + words.html.length > LONGEST) words.html = bytes("");
-  const name = (plain || plainOf(box)).split("\n").find((l) => l.trim())?.trim().slice(0, 200) ?? "Text";
-  box.replaceChildren();
-  pasted = undefined;
-  typed();
-  $("compose").close();
-  choose([{ name, size: words.plain.length + words.html.length }], words);
-};
-
-/** Pages without HTTPS can only copy during a tap, and only what is selected. The event then swaps in the real text. */
-function copy({ plain, html }) {
-  const some = document.createElement("span"), selection = getSelection();
-  some.textContent = "text";
-  some.className = "heard";
-  some.style.userSelect = some.style.webkitUserSelect = "text";
-  document.body.append(some);
-  let done = false;
-  const swap = (e) => {
-    e.preventDefault();
-    e.clipboardData.setData("text/plain", plain);
-    if (html) e.clipboardData.setData("text/html", html);
-    done = true;
-  };
-  document.addEventListener("copy", swap);
-  try {
-    selection.selectAllChildren(some);
-    done = document.execCommand("copy") && done;
-  } catch { done = false; } finally {
-    document.removeEventListener("copy", swap);
-    selection.removeAllRanges();
-    some.remove();
-  }
-  return done;
-}
-
-/** Text from the PC. */
-async function words(entry, plainLength) {
-  const lost = () => { if (session !== entry.mine) throw new Refused("Paired again"); offline = true; status(); };
-  try {
-    const data = await ask([numbers(7, entry.id, 0)], lost), text = (b) => new TextDecoder().decode(b);
-    await ask([numbers(5, entry.id, 1)], lost);
-    online();
-    entry.kept = { plain: text(data.subarray(0, plainLength)), html: text(data.subarray(plainLength)) };
-  } catch (e) {
-    if (e instanceof Gone && session === entry.mine) gone(e);
-    else { mark(entry, "failed", `${e.message}. Send it again from the PC.`); entry.end.replaceChildren(); }
-    return;
-  }
-  const name = entry.li.querySelector("b"), lines = entry.kept.plain.split("\n");
-  name.textContent = lines.find((l) => l.trim())?.trim().slice(0, 300) ?? "Text";
-  const about = lines.length > 1 ? `${lines.length} lines` : "Text";
-  mark(entry, "done", about);
-  $("heard").textContent = "Text from the PC is ready to copy";
-  const b = button(entry, "Copy", "Copy the text");
-  let back;
-  b.onclick = () => {
-    clearTimeout(back);
-    if (copy(entry.kept)) {
-      b.textContent = "Copied";
-      b.classList.add("used");
-      back = setTimeout(() => { b.textContent = "Copy"; }, 2000);
-    } else {
-      name.textContent = entry.kept.plain;
-      entry.li.classList.add("whole");
-      entry.text.textContent = "Press and hold the text to copy it.";
-    }
-  };
-}
-
 // ---- Files from the PC
 
 const TYPES = { jpg: "image/jpeg", jpeg: "image/jpeg", png: "image/png", gif: "image/gif", webp: "image/webp", heic: "image/heic", heif: "image/heic",
@@ -484,17 +343,7 @@ const apple = /iPhone|iPad/.test(navigator.userAgent) || (/Mac/.test(navigator.u
 /** What the PC offered, by its number. */
 let got = new Map(), gets = Promise.resolve();
 
-function offered({ id, name, size: bytes, text }, top) {
-  if (text !== undefined) {
-    const entry = { id, words: true, saved: true, ...row("Text", "TEXT"), mine: session };
-    got.set(id, entry);
-    $("got").insertBefore(entry.li, top);
-    $("from").hidden = false;
-    status();
-    mark(entry, "waiting", "Getting it");
-    gets = gets.then(() => words(entry, text));
-    return;
-  }
+function offered({ id, name, size: bytes }, top) {
   const entry = { id, name, size: bytes, ...row(name), mine: session };
   got.set(id, entry);
   $("got").insertBefore(entry.li, top);
