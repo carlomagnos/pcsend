@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>pcsend</title>
+<meta name="description" content="Send files between your phone and PCs. Open this page on both, scan the QR code, and send. Nothing to install.">
+<meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#000000" media="(prefers-color-scheme: dark)">
+<link rel="icon" href="/logo.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="/icon.png">
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="stylesheet" href="/style.css">
+<script type="module" src="/app.js"></script>
+</head>
+<body>
+<header class="brand"><svg viewBox="1 1 14 14" aria-hidden="true"><path fill-rule="evenodd" d="M1 1h9v9H1zM6 6h9v9H6z"/></svg>pcsend</header>
+
+<main id="home" hidden>
+  <div class="top"><h1>Paired devices</h1><button class="btn" id="add"><svg class="i" viewBox="0 0 12 12" aria-hidden="true"><path d="M6 1v10M1 6h10"/></svg>Pair</button></div>
+  <div id="devices"></div>
+  <p class="quiet" id="hint"></p>
+  <input id="files" type="file" multiple hidden>
+</main>
+
+<main id="pair">
+  <div class="top"><button class="back" id="back" aria-label="Back" hidden><svg class="i" viewBox="0 0 18 18" aria-hidden="true"><path d="M11 3.5L5.5 9l5.5 5.5"/></svg></button><h1>Pair a phone or PC</h1></div>
+  <p id="notice" role="status" hidden></p>
+  <div class="both">
+    <div class="scan">
+      <div id="qr" role="img" aria-label="QR code to pair a phone"></div>
+      <details><summary>QR code doesn’t work? Try this</summary><p class="quiet">On the phone, open <b id="address"></b> and type the code <b class="same"></b>.</p></details>
+    </div>
+    <div>
+      <section>
+        <h2>Phone</h2>
+        <p class="quiet">Scan the QR code with the camera. It connects by itself.</p>
+      </section>
+      <section>
+        <h2>PC</h2>
+        <p class="quiet">Open this page on the other PC and type this there:</p>
+        <p class="code" id="digits">––– –––</p>
+        <p class="quiet" id="left">Getting a code</p>
+        <label class="type" for="code">Or type the other device’s code here</label>
+        <div class="slots"><input id="code" inputmode="numeric" maxlength="7" autocomplete="off" aria-describedby="wrong"><span></span><span></span><span></span><span></span><span></span><span></span></div>
+        <p id="wrong" role="alert"></p>
+      </section>
+    </div>
+  </div>
+</main>
+<div class="heard" id="heard" role="status"></div>
+<noscript><p>pcsend needs JavaScript to connect your devices.</p></noscript>
+</body>
+</html>

@@ -1,0 +1,463 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>pcsend window, mockup</title>
+<!-- A clickable mockup. Nothing is sent. What is inside #app is meant to become the real window. -->
+<style>
+  :root {
+    --paper: #fff; --ink: #000; --second: rgb(0 0 0 / .6); --line: rgb(0 0 0 / .12); --fill: rgb(0 0 0 / .05); --shape: rgb(0 0 0 / .46);
+    --desk: #c9ccd1; --bar: rgb(243 243 245 / .92); --shadow: 0 0 0 1px rgb(0 0 0 / .14), 0 2px 6px rgb(0 0 0 / .12), 0 24px 60px rgb(0 0 0 / .26);
+    --out: cubic-bezier(.25, .46, .45, .94); color-scheme: light;
+  }
+  :root.dark {
+    --paper: #000; --ink: #fff; --second: rgb(255 255 255 / .64); --line: rgb(255 255 255 / .17); --fill: rgb(255 255 255 / .11); --shape: rgb(255 255 255 / .46);
+    --desk: #2b2e33; --bar: rgb(24 24 26 / .94); --shadow: 0 0 0 1px rgb(255 255 255 / .22), 0 24px 60px rgb(0 0 0 / .6); color-scheme: dark;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html { height: 100%; }
+  body { min-height: 100%; font: 400 .875rem/1.45 "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif; color: var(--ink); background: var(--desk); display: grid; grid-template-rows: auto minmax(0, 1fr) auto; height: 100svh; overflow: hidden; }
+  button { font: inherit; color: inherit; background: none; border: 0; cursor: pointer; }
+  ul { list-style: none; }
+  svg { display: block; }
+  [hidden] { display: none !important; }
+  :focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
+  .heard { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+
+  /* ---- Around the window: only for the mockup */
+  #try { display: flex; flex-wrap: wrap; align-items: center; gap: .375rem; padding: .625rem .875rem; background: var(--bar); font-size: .8125rem; }
+  #try b { font-weight: 600; margin-inline-end: .375rem; }
+  #try button { min-height: 1.875rem; padding-inline: .75rem; border-radius: 1rem; border: 1px solid var(--line); background: var(--paper); }
+  #desk { position: relative; display: grid; place-items: center; padding: 1rem; min-height: 0; }
+  #taskbar { display: flex; justify-content: flex-end; align-items: center; gap: .25rem; height: 3rem; padding-inline: .75rem; background: var(--bar); font-size: .75rem; position: relative; }
+  #tray { width: 2.25rem; height: 2.25rem; display: grid; place-items: center; border-radius: .375rem; }
+  .app-icon { width: 1.125rem; height: 1.125rem; border-radius: .25rem; background: #000; padding: .1875rem; fill: #fff; box-shadow: 0 0 0 1px rgb(255 255 255 / .25); }
+  #clock { text-align: end; padding-inline: .5rem; line-height: 1.3; font-variant-numeric: tabular-nums; }
+  #traymenu { position: absolute; inset: auto 5rem 3.25rem auto; min-width: 12rem; padding: .3125rem; border-radius: .625rem; background: var(--paper); box-shadow: var(--shadow); z-index: 9; font-size: .875rem; }
+  #traymenu button { display: block; width: 100%; text-align: start; padding: .4375rem .75rem; border-radius: .375rem; }
+  #toast { position: fixed; inset: auto .75rem 3.75rem auto; width: min(22.5rem, calc(100vw - 1.5rem)); padding: 1rem; border-radius: .625rem; background: var(--paper); box-shadow: var(--shadow); z-index: 8; }
+  #toast header { display: flex; align-items: center; gap: .5rem; font-size: .75rem; color: var(--second); margin-bottom: .625rem; }
+  #toast header button { margin-inline-start: auto; width: 1.75rem; height: 1.75rem; margin-block: -.375rem; border-radius: .375rem; }
+  #toast strong { display: block; font-weight: 600; }
+  #toast p { color: var(--second); display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; white-space: pre-line; }
+  #toast footer { display: flex; gap: .5rem; margin-top: .875rem; }
+  #toast footer button { flex: 1; min-height: 2rem; border-radius: .375rem; background: var(--fill); }
+  #chip { position: fixed; top: 0; left: 0; z-index: 10; pointer-events: none; display: flex; align-items: center; gap: .5rem; padding: .5rem .75rem; border-radius: .5rem; background: var(--paper); box-shadow: var(--shadow); font-weight: 500; }
+
+  /* ---- The window */
+  #app { position: relative; width: min(42rem, 100%); height: min(31rem, 100%); display: flex; flex-direction: column; border-radius: .625rem; overflow: hidden; background: var(--paper); box-shadow: var(--shadow); container: app / inline-size; }
+  #app header.title { flex: none; display: flex; align-items: center; height: 2.5rem; padding-inline-start: 1.5rem; -webkit-user-select: none; user-select: none; }
+  .title .mark { width: .9375rem; height: .9375rem; fill: var(--ink); margin-inline-end: .5rem; }
+  .title .who { font-size: .8125rem; font-weight: 600; margin-inline-end: auto; }
+  .title button { width: 2.875rem; height: 2.5rem; display: grid; place-items: center; }
+  .title svg.i { width: .75rem; height: .75rem; }
+  .i { fill: none; stroke: currentColor; stroke-width: 1.25; stroke-linecap: round; stroke-linejoin: round; }
+  .title #gear svg { width: 1.0625rem; height: 1.0625rem; }
+  .title :focus-visible { outline-offset: -3px; }
+  .view { flex: 1; min-height: 0; display: flex; flex-direction: column; padding: .75rem 1.5rem 1.5rem; }
+  h1 { font: 600 1.5rem/1.2 "Segoe UI Variable Display", "Segoe UI", system-ui, sans-serif; letter-spacing: -.012em; text-wrap: balance; }
+  h2 { font-size: .875rem; font-weight: 600; }
+  .quiet { color: var(--second); text-wrap: pretty; }
+  .btn { min-height: 2rem; padding: .25rem .875rem; border-radius: 1rem; background: var(--fill); font-weight: 500; white-space: nowrap; }
+  .btn.main { background: var(--ink); color: var(--paper); font-weight: 600; }
+  .btn:disabled { opacity: .4; cursor: default; }
+
+  /* Devices. Each is a square, like in the logo, and fills with ink while something moves. */
+  .top { display: flex; align-items: center; gap: 1rem; margin-bottom: 1rem; }
+  .top h1 { margin-inline-end: auto; }
+  #add { display: flex; align-items: center; gap: .375rem; }
+  #add svg { width: .75rem; height: .75rem; stroke-width: 1.75; }
+  #devices { flex: 1; min-height: 0; overflow-y: auto; display: grid; grid-template-columns: repeat(auto-fit, minmax(11rem, 1fr)); grid-auto-rows: minmax(10rem, 1fr); gap: .75rem; }
+  .device { position: relative; isolation: isolate; overflow: hidden; border-radius: .75rem; background: var(--paper); border: 1.5px solid var(--ink); }
+  .device .ink { position: absolute; inset: 0; background: var(--ink); transform: scaleY(var(--part, 0)); transform-origin: bottom; }
+  /* White with "difference" is ink on paper, and paper on ink, at every height of the fill. */
+  .device .face { position: absolute; inset: 0; z-index: 1; pointer-events: none; display: flex; flex-direction: column; padding: 1.125rem 1.25rem; color: #fff; mix-blend-mode: difference; }
+  .device .glyph { width: 2.5rem; height: 2.5rem; margin-inline-start: -.25rem; stroke-width: 1.5; }
+  .device .name { margin-top: auto; font-size: 1.25rem; font-weight: 600; line-height: 1.25; overflow-wrap: anywhere; }
+  .device .state { opacity: .68; font-variant-numeric: tabular-nums; min-height: 1.45em; overflow-wrap: anywhere; }
+  .device .percent { position: absolute; inset: 1rem 1.25rem auto auto; font: 600 2.75rem/1 "Segoe UI Variable Display", "Segoe UI", system-ui, sans-serif; letter-spacing: -.03em; font-variant-numeric: tabular-nums; }
+  /* The whole square is the button. */
+  .device .hit { position: absolute; inset: 0; z-index: 2; border-radius: inherit; }
+  .device .hit:focus-visible { outline-offset: -6px; }
+  .device .off { position: absolute; inset: .625rem .625rem auto auto; z-index: 3; width: 2.25rem; height: 2.25rem; display: grid; place-items: center; border-radius: 50%; opacity: 0; }
+  .device:hover .off, .device .off:focus-visible { opacity: .7; }
+  .device.moving :is(.off, .hit), .dragging .off { display: none; }
+  .device.target .ink { transform: none; }
+  .where { display: flex; align-items: center; justify-content: space-between; gap: 1rem; margin-top: .875rem; min-height: 1.75rem; }
+  .where button { white-space: nowrap; padding: .25rem .5rem; margin-inline-end: -.5rem; border-radius: .375rem; font-weight: 500; }
+  .thumb { width: 2.5rem; height: 2.5rem; flex: none; display: grid; place-items: center; border-radius: .375rem; background: var(--fill); }
+  .thumb svg { width: 1.125rem; height: 1.125rem; }
+
+  /* Pairing */
+  .head { display: flex; align-items: center; gap: .75rem; margin-bottom: 1.25rem; }
+  .back { width: 2.25rem; height: 2.25rem; margin-inline-start: -.5rem; display: grid; place-items: center; border-radius: 50%; }
+  .back svg { width: 1.125rem; height: 1.125rem; stroke-width: 1.75; }
+  .both { flex: 1; min-height: 0; overflow-y: auto; display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 2.5rem; align-items: center; }
+  .scan { width: clamp(11rem, 34cqi, 15rem); }
+  .scan summary { margin-top: .75rem; list-style: none; cursor: pointer; color: var(--second); text-decoration: underline; text-underline-offset: .2em; border-radius: .25rem; }
+  .scan summary::-webkit-details-marker { display: none; }
+  .scan details p { margin-top: .375rem; }
+  #qr { width: 100%; padding: 1rem; border-radius: .75rem; background: #fff; border: 1.5px solid #000; }
+  #qr svg { width: 100%; height: auto; fill: #000; shape-rendering: crispEdges; }
+  .both section + section { margin-top: 1.75rem; padding-top: 1.75rem; border-top: 1px solid var(--line); }
+  .code { font: 600 clamp(2.25rem, 8cqi, 3.5rem)/1.05 "Segoe UI Variable Display", "Segoe UI", system-ui, sans-serif; letter-spacing: -.01em; font-variant-numeric: tabular-nums; margin-block: .25rem .375rem; white-space: nowrap; }
+  .link { font-weight: 600; -webkit-user-select: all; user-select: all; }
+  .slots { position: relative; display: flex; gap: .375rem; margin-block: .75rem .5rem; max-width: 18rem; }
+  .slots input { position: absolute; inset: 0; width: 100%; opacity: 0; font-size: 1rem; cursor: text; }
+  .slots span { flex: 1; height: 2.75rem; display: grid; place-items: center; border: 1px solid var(--shape); border-radius: .5rem; font-size: 1.25rem; font-weight: 600; }
+  .slots span:nth-of-type(4) { margin-inline-end: .5rem; }
+  .slots input:focus ~ .next { border-color: var(--ink); box-shadow: inset 0 0 0 1px var(--ink); }
+
+  /* Settings */
+  #settings ul { overflow-y: auto; }
+  #settings li { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 1.5rem; padding-block: .9375rem; }
+  #settings li + li { border-top: 1px solid var(--line); }
+  #settings li b { font-weight: 600; }
+  #settings li span { display: block; }
+  .switch { width: 2.75rem; height: 1.5rem; padding: .1875rem; border-radius: 1rem; border: 1.5px solid var(--shape); }
+  .switch::before { content: ""; display: block; width: .875rem; height: .875rem; border-radius: 50%; background: var(--shape); }
+  .switch[aria-checked=true] { background: var(--ink); border-color: var(--ink); }
+  .switch[aria-checked=true]::before { background: var(--paper); transform: translateX(1.25rem); }
+  kbd { font: inherit; font-weight: 600; padding: .1875rem .5rem; border: 1px solid var(--line); border-bottom-width: 2px; border-radius: .375rem; white-space: nowrap; }
+
+  /* The shortcut, over any other app */
+  #quick { position: absolute; z-index: 7; top: 12%; left: 50%; translate: -50% 0; width: min(27rem, calc(100% - 2rem)); padding: .5rem; border-radius: .75rem; background: var(--paper); box-shadow: var(--shadow); }
+  #quick .copied { display: flex; align-items: center; gap: .75rem; padding: .625rem .75rem .875rem; }
+  #quick .copied p { min-width: 0; }
+  #quick .copied b { display: block; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #quick button { width: 100%; display: flex; align-items: center; gap: .75rem; min-height: 2.75rem; padding: .375rem .75rem; border-radius: .5rem; text-align: start; font-weight: 500; }
+  #quick button svg { width: 1.25rem; height: 1.25rem; }
+  #quick button kbd { margin-inline-start: auto; font-size: .75rem; opacity: 0; border-color: currentColor; }
+  #quick button:focus { background: var(--ink); color: var(--paper); outline: none; }
+  #quick button:focus kbd { opacity: 1; }
+
+  /* A narrow window */
+  @container app (max-width: 34rem) {
+    .view { padding-inline: 1rem; }
+    .both { grid-template-columns: 1fr; gap: 1.5rem; align-items: start; }
+    .scan { width: min(15rem, 100%); }
+  }
+  @media (max-width: 40rem) { #desk { padding: .5rem; } }
+
+  @media (hover: hover) and (pointer: fine) {
+    .title button:hover, .back:hover, .where button:hover, #tray:hover, #toast header button:hover, #traymenu button:hover, #try button:hover { background: var(--fill); }
+    .scan summary:hover { color: var(--ink); }
+    .title #close:hover { background: #c42b1c; color: #fff; }
+    .btn:hover:enabled, #toast footer button:hover { background: var(--line); }
+    .btn.main:hover:enabled { background: var(--ink); opacity: .84; }
+    .device:not(.moving, .target):hover { background: linear-gradient(var(--fill), var(--fill)), var(--paper); }
+  }
+  @media (prefers-reduced-motion: no-preference) {
+    .btn, #try button { transition: transform 110ms var(--out), background-color 110ms var(--out), opacity 110ms var(--out); }
+    .btn:active:enabled, #try button:active { transform: scale(.97); }
+    .device { transition: transform 110ms var(--out); }
+    .device:has(.hit:active) { transform: scale(.985); }
+    .device.target .ink, .device.settle .ink { transition: transform 220ms var(--out); }
+    .switch, .switch::before { transition: transform 140ms var(--out), background-color 140ms var(--out); }
+    .view, #quick, #traymenu { transition: opacity 160ms var(--out); }
+    #toast { transition: transform 260ms var(--out), opacity 200ms var(--out); }
+    #app { transition: transform 220ms var(--out), opacity 180ms var(--out), display 220ms allow-discrete; transform-origin: calc(100% + 4rem) calc(100% + 4rem); }
+    #app.tucked { transform: scale(.4); opacity: 0; }
+    @starting-style { .view, #quick, #traymenu { opacity: 0; } #toast { transform: translateX(2rem); opacity: 0; } }
+  }
+  #app.tucked { display: none; }
+  @media (forced-colors: active) { .device .face { mix-blend-mode: normal; color: CanvasText; } .device .ink { display: none; } .switch[aria-checked=true] { background: Highlight; } }
+</style>
+
+<nav id="try" aria-label="Try the mockup">
+  <b>Mockup. Try:</b>
+  <button data-do="drag">Drag files in</button>
+  <button data-do="photo">iPhone sends a photo</button>
+  <button data-do="quick">Shortcut from another app</button>
+  <button data-do="first">First start</button>
+  <button data-do="dark">Dark</button>
+</nav>
+
+<main id="desk">
+  <div id="app" role="group" aria-label="pcsend window">
+    <header class="title">
+      <svg class="mark" viewBox="1 1 14 14" aria-hidden="true"><path fill-rule="evenodd" d="M1 1h9v9H1zM6 6h9v9H6z"/></svg>
+      <span class="who">pcsend</span>
+      <button id="gear" aria-label="Settings" title="Settings"><svg class="i" viewBox="0 0 18 18"><path d="M2 5.5h7M13.5 5.5H16M2 12.5h2.5M9 12.5h7"/><circle cx="11.25" cy="5.5" r="2.25"/><circle cx="6.75" cy="12.5" r="2.25"/></svg></button>
+      <button id="min" aria-label="Minimize"><svg class="i" viewBox="0 0 12 12"><path d="M1 6h10"/></svg></button>
+      <button id="close" aria-label="Close to the tray" title="Close to the tray"><svg class="i" viewBox="0 0 12 12"><path d="M1.5 1.5l9 9M10.5 1.5l-9 9"/></svg></button>
+    </header>
+
+    <div class="view" id="home">
+      <div class="top"><h1>Paired devices</h1><button class="btn" id="add"><svg class="i" viewBox="0 0 12 12" aria-hidden="true"><path d="M6 1v10M1 6h10"/></svg>Pair</button></div>
+      <div id="devices"></div>
+      <p class="where"><span class="quiet">Click a device to send files, or drop them on it.</span><button id="folder">Open Downloads</button></p>
+      <input id="files" type="file" multiple hidden>
+    </div>
+
+    <div class="view" id="pair" hidden>
+      <div class="head"><button class="back" aria-label="Back"><svg class="i" viewBox="0 0 18 18"><path d="M11 3.5L5.5 9l5.5 5.5"/></svg></button><h1>Pair a phone or PC</h1></div>
+      <div class="both">
+        <div class="scan">
+          <div id="qr" role="img" aria-label="QR code to pair a phone"></div>
+          <details><summary>QR code doesn’t work? Try this</summary><p class="quiet">On the phone, open <span class="link">192.168.1.20:47812</span> in the browser and type the code <span class="link">482 913</span>.</p></details>
+        </div>
+        <div>
+          <section>
+            <h2>Phone</h2>
+            <p class="quiet">Scan the QR code with the camera. It connects by itself.</p>
+          </section>
+          <section>
+            <h2>PC</h2>
+            <p class="quiet">Open pcsend on the other PC and type this there:</p>
+            <p class="code" id="digits">482 913</p>
+            <p class="quiet" id="left"></p>
+            <p style="margin-top:1rem">Or type the other PC’s code here</p>
+            <label class="slots"><span class="heard" style="flex:none">Code of the other PC</span><input id="code" inputmode="numeric" maxlength="6" autocomplete="off"></label>
+          </section>
+        </div>
+      </div>
+    </div>
+
+    <div class="view" id="settings" hidden>
+      <div class="head"><button class="back" aria-label="Back"><svg class="i" viewBox="0 0 18 18"><path d="M11 3.5L5.5 9l5.5 5.5"/></svg></button><h1>Settings</h1></div>
+      <ul>
+        <li><div><b>Save files to</b><span class="quiet">C:\Users\you\Downloads</span></div><button class="btn">Change</button></li>
+        <li><div><b>Shortcut to send copied files</b><span class="quiet">Copy files in Explorer, then press it. Works while pcsend is open.</span></div><kbd>Ctrl Alt S</kbd></li>
+        <li><div><b id="s1">Notifications</b><span class="quiet">When something arrives and this window is not in front.</span></div><button class="switch" role="switch" aria-checked="true" aria-labelledby="s1"></button></li>
+        <li><div><b id="s2">Right-click menu in Explorer</b><span class="quiet">Adds Send with pcsend to files and folders.</span></div><button class="switch" role="switch" aria-checked="true" aria-labelledby="s2"></button></li>
+        <li><div><b>Allowed in the firewall</b><span class="quiet">Other devices can reach this PC while pcsend is open.</span></div><button class="btn">Remove</button></li>
+      </ul>
+    </div>
+
+  </div>
+
+  <div id="quick" role="dialog" aria-label="Send copied files" hidden>
+    <div class="copied"><span class="thumb"><svg class="i" viewBox="0 0 18 18"><path d="M10.5 1.75H4.25v14.5h9.5V5zM10.5 1.75V5h3.25"/></svg></span><p><b>notes.md and 2 more</b><span class="quiet">3 copied files, 4.2 MB</span></p></div>
+    <div id="quicklist"></div>
+  </div>
+</main>
+
+<footer id="taskbar">
+  <button id="tray" aria-label="pcsend in the tray" aria-haspopup="menu"><svg class="app-icon" viewBox="1 1 14 14"><path fill-rule="evenodd" d="M1 1h9v9H1zM6 6h9v9H6z"/></svg></button>
+  <div id="clock"></div>
+  <div id="traymenu" role="menu" hidden><button role="menuitem" data-tray="open">Open pcsend</button><button role="menuitem" data-tray="quit">Quit and disconnect</button></div>
+</footer>
+<div id="toast" role="status" hidden></div>
+<div id="chip" hidden><span class="thumb"><svg class="i" viewBox="0 0 18 18"><path d="M10.5 1.75H4.25v14.5h9.5V5zM10.5 1.75V5h3.25"/></svg></span>3 files</div>
+<div class="heard" id="heard" role="status"></div>
+
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+const make = (html) => { const t = document.createElement("template"); t.innerHTML = html.trim(); return t.content.firstChild; };
+const GLYPH = {
+  phone: '<rect x="9" y="3" width="14" height="26" rx="3"/><path d="M14.5 25.5h3"/>',
+  laptop: '<rect x="5.5" y="7" width="21" height="14" rx="1.5"/><path d="M2.5 25h27"/>',
+  pc: '<rect x="3.5" y="5" width="25" height="17" rx="1.5"/><path d="M16 22v5M10.5 27h11"/>',
+};
+const glyph = (kind, name = "glyph") => `<svg class="i ${name}" viewBox="0 0 32 32" aria-hidden="true">${GLYPH[kind]}</svg>`;
+const devices = [
+  { id: "iphone", name: "iPhone", kind: "phone", state: "Connected" },
+  { id: "laptop", name: "laptop", kind: "laptop", state: "Connected, local network" },
+];
+function show(view) {
+  for (const v of ["home", "pair", "settings"]) $(v).hidden = v !== view;
+  if (view === "pair") { document.querySelector(".scan details").open = false; started = Date.now(); $("code").value = ""; slots(); $("code").focus({ preventScroll: true }); }
+}
+
+function drawDevices() {
+  $("devices").replaceChildren(...devices.map((d) => {
+    const e = d.el = make(`<div class="device" role="group"><div class="ink"></div><div class="face">${glyph(d.kind)}<span class="percent" hidden></span><p class="name"></p><p class="state"></p></div>
+      <button class="hit"></button><button class="off" title="Disconnect"><svg class="i" width="12" height="12" viewBox="0 0 12 12"><path d="M1.5 1.5l9 9M10.5 1.5l-9 9"/></svg></button></div>`);
+    const [hit, off] = e.querySelectorAll("button");
+    e.setAttribute("aria-label", d.name);
+    e.querySelector(".name").textContent = d.name;
+    e.querySelector(".state").textContent = d.state;
+    hit.setAttribute("aria-label", `Send files to ${d.name}`);
+    hit.onclick = () => { sendingTo = d; $("files").click(); };
+    off.setAttribute("aria-label", `Disconnect ${d.name}`);
+    off.onclick = () => { devices.splice(devices.indexOf(d), 1); drawDevices(); if (!devices.length) show("pair"); };
+    e.ondragenter = e.ondragover = (ev) => { ev.preventDefault(); aim(e); };
+    e.ondrop = (ev) => { ev.preventDefault(); drop(d, ev.dataTransfer.files.length); };
+    e.onpointerenter = () => { if (held) aim(e); };
+    return e;
+  }));
+}
+
+let sendingTo;
+$("add").onclick = () => show("pair");
+$("files").onchange = (e) => { const n = e.target.files.length; e.target.value = ""; if (n) move(sendingTo, count(n)); };
+const count = (n) => ({ name: n === 1 ? "1 file" : `${n} files` });
+
+/** Fills the square of this device, then says there what came or went. */
+function move(d, item, coming) {
+  if (d.busy) return;
+  d.busy = true;
+  show("home");
+  const e = d.el, percent = e.querySelector(".percent"), state = e.querySelector(".state"), start = performance.now(), length = 3600;
+  e.classList.add("moving");
+  percent.hidden = false;
+  (function step(now) {
+    const t = Math.min(1, Math.max(0, now - start) / length), left = Math.ceil((1 - t) * length / 1000);
+    e.style.setProperty("--part", t);
+    percent.textContent = `${Math.floor(t * 100)}%`;
+    state.textContent = t < 1 ? `${coming ? "Receiving" : "Sending"}, ${left}\u00a0s left` : `${item.name} ${coming ? "arrived" : "sent"}`;
+    if (t < 1) return requestAnimationFrame(step);
+    $("heard").textContent = `${item.name} ${coming ? "arrived" : "sent"}`;
+    if (coming) notify(d, item);
+    setTimeout(() => {
+      e.classList.add("settle");
+      e.style.setProperty("--part", 0);
+      percent.hidden = true;
+      setTimeout(() => { e.classList.remove("moving", "settle"); d.busy = false; }, 240);
+      // It stays readable for a while.
+      setTimeout(() => { if (!d.busy && !held) state.textContent = d.state; }, 6000);
+    }, 900);
+  })(start);
+}
+
+let gone;
+/** Windows shows this when the window is not in front. */
+function notify(d, item) {
+  if (!$("app").classList.contains("tucked")) return;
+  clearTimeout(gone);
+  const t = $("toast");
+  t.innerHTML = '<header><svg class="app-icon" viewBox="1 1 14 14"><path fill-rule="evenodd" d="M1 1h9v9H1zM6 6h9v9H6z"/></svg>pcsend<button aria-label="Dismiss">✕</button></header><strong></strong><p></p><footer></footer>';
+  t.querySelector("strong").textContent = `From ${d.name}`;
+  t.querySelector("p").textContent = item.name;
+  for (const a of ["Open", "Show in folder"]) {
+    const b = make(`<button>${a}</button>`);
+    b.onclick = () => { t.hidden = true; };
+    t.querySelector("footer").append(b);
+  }
+  t.querySelector("header button").onclick = () => { t.hidden = true; };
+  t.hidden = false;
+  gone = setTimeout(() => { t.hidden = true; }, 9000);
+}
+
+function tuck(away) {
+  $("app").classList.toggle("tucked", away);
+  $("traymenu").hidden = true;
+  if (!away) $("toast").hidden = true;
+}
+
+// ---- Files over the window
+let held = false;
+const aim = (e) => devices.forEach((d) => d.el.classList.toggle("target", d.el === e));
+function drag(on) {
+  $("app").classList.toggle("dragging", on);
+  devices.forEach((d) => { if (!d.busy) d.el.querySelector(".state").textContent = on ? "Drop here to send" : d.state; });
+  if (!on) aim();
+}
+function hold(on, at) {
+  held = on;
+  $("chip").hidden = !on;
+  drag(on);
+  if (on) follow(at);
+}
+const follow = (e) => { $("chip").style.transform = `translate(${e.clientX + 12}px, ${e.clientY + 12}px)`; };
+function drop(d, n) {
+  hold(false);
+  move(d, count(n));
+}
+addEventListener("pointermove", (e) => {
+  if (!held) return;
+  follow(e);
+  if (!e.target.closest?.(".device")) aim();
+});
+addEventListener("click", (e) => {
+  if (!held || e.target.closest("#try")) return;
+  e.preventDefault();
+  e.stopPropagation();
+  const d = devices.find((d) => d.el.contains(e.target));
+  if (d) drop(d, 3); else hold(false);
+}, true);
+$("app").addEventListener("dragenter", (e) => { e.preventDefault(); if (devices.length) { show("home"); drag(true); } });
+$("app").addEventListener("dragleave", (e) => { if (!$("app").contains(e.relatedTarget)) drag(false); });
+addEventListener("dragover", (e) => e.preventDefault());
+addEventListener("drop", (e) => { e.preventDefault(); drag(false); });
+
+// ---- The shortcut
+function quick() {
+  if (!devices.length) return;
+  tuck(true);
+  $("quicklist").replaceChildren(...devices.map((d) => {
+    const b = make(`<button>${glyph(d.kind, "")}<span></span><kbd>Enter</kbd></button>`);
+    b.querySelector("span").textContent = d.name;
+    b.onmouseenter = () => b.focus();
+    b.onclick = () => { $("quick").hidden = true; move(d, { name: "notes.md and 2 more" }); };
+    return b;
+  }));
+  $("quick").hidden = false;
+  $("quicklist").firstChild.focus();
+}
+$("quick").onkeydown = (e) => {
+  const all = [...$("quicklist").children], at = all.indexOf(document.activeElement);
+  if (e.key === "ArrowDown") all[(at + 1) % all.length].focus();
+  else if (e.key === "ArrowUp") all[(at + all.length - 1) % all.length].focus();
+  else return;
+  e.preventDefault();
+};
+addEventListener("pointerdown", (e) => {
+  if (!e.target.closest("#quick, #try")) $("quick").hidden = true;
+  if (!e.target.closest("#traymenu, #tray")) $("traymenu").hidden = true;
+});
+
+// ---- Pairing
+let started = Date.now();
+const QR = ["█▀▀▀▀▀█ ▄▀ ▄█▄ ▄█ █▀▀▀▀▀█", "█ ███ █ ▀███▀  ▄▀ █ ███ █", "█ ▀▀▀ █ █▄ ▄ █▄▄█ █ ▀▀▀ █", "▀▀▀▀▀▀▀ █▄▀ █ █ █ ▀▀▀▀▀▀▀", "██▄▀▄ ▀▀  █▄ ▄ ▀█▄▀██ ▀█▄", "█▄▄ █▄▀██▀▀  ▀▀▀▀▄▄ ▀▀▄▀█", "▀▄ ▄▀ ▀▄█▄▄▄█ ███ ▄█▀█ ▄▄", "▀▄█  ▀▀▀ █▀ █▄  ▀▀▀ ▄▀█▀ ", "▀▀  ▀ ▀ █▀ ▀ ▀█▀█▀▀▀█▀█▄█", "█▀▀▀▀▀█ ▀█ ▄ █ ██ ▀ █▄▀ ▄", "█ ███ █ ▄▀▀██ █ █▀███▄▀█ ", "█ ▀▀▀ █ ▄ ████▄▄▄▀▄ ▄   █", "▀▀▀▀▀▀▀ ▀▀▀▀▀ ▀▀ ▀  ▀   ▀"];
+const dots = QR.flatMap((l, y) => [...l].flatMap((c, x) => ["█▀".includes(c) && `M${x} ${2 * y}h1v1h-1z`, "█▄".includes(c) && `M${x} ${2 * y + 1}h1v1h-1z`])).filter(Boolean).join("");
+$("qr").innerHTML = `<svg viewBox="0 0 25 25"><path d="${dots}"/></svg>`;
+for (let i = 0; i < 6; i++) document.querySelector(".slots").append(document.createElement("span"));
+function slots() {
+  const cells = document.querySelectorAll(".slots span:not(.heard)"), v = $("code").value;
+  cells.forEach((c, i) => { c.textContent = v[i] ?? ""; c.classList.toggle("next", i === v.length); });
+}
+$("code").oninput = () => {
+  $("code").value = $("code").value.replace(/\D/g, "").slice(0, 6);
+  slots();
+  if ($("code").value.length === 6) paired({ id: "pc", name: "office-pc", kind: "pc", state: "Connected, Tailscale" });
+};
+$("qr").onclick = () => paired({ id: "iphone", name: "iPhone", kind: "phone", state: "Connected" });
+function paired(d) {
+  if (!devices.some((x) => x.id === d.id)) devices.push(d);
+  drawDevices();
+  show("home");
+  $("heard").textContent = `${d.name} connected`;
+}
+setInterval(() => {
+  const s = 119 - Math.floor((Date.now() - started) / 1000) % 120;
+  $("left").textContent = `New code in ${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
+  $("clock").innerHTML = `${new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}<br>${new Date().toLocaleDateString()}`;
+}, 250);
+
+// ---- Buttons
+document.querySelectorAll(".back").forEach((b) => { b.onclick = () => show("home"); });
+document.querySelectorAll(".switch").forEach((b) => { b.onclick = () => b.setAttribute("aria-checked", b.getAttribute("aria-checked") !== "true"); });
+$("gear").onclick = () => show($("settings").hidden ? "settings" : "home");
+$("close").onclick = $("min").onclick = () => tuck(true);
+$("tray").onclick = () => { $("traymenu").hidden = !$("traymenu").hidden; };
+$("traymenu").onclick = (e) => {
+  if (e.target.dataset.tray === "quit") { devices.length = 0; drawDevices(); tuck(true); }
+  if (e.target.dataset.tray === "open") { tuck(false); show(devices.length ? "home" : "pair"); }
+};
+addEventListener("keydown", (e) => {
+  if (e.ctrlKey && e.altKey && e.code === "KeyS") { e.preventDefault(); quick(); }
+  if (e.key !== "Escape") return;
+  if (held) hold(false);
+  else if (!$("quick").hidden) $("quick").hidden = true;
+  else show("home");
+});
+const TRY = {
+  drag: (e) => { if (!devices.length) return; tuck(false); show("home"); hold(!held, e); },
+  photo: () => arrive({ name: "IMG_2042.HEIC" }),
+  quick,
+  first: () => { devices.length = 0; drawDevices(); tuck(false); show("pair"); },
+  dark: (e) => { const dark = document.documentElement.classList.toggle("dark"); e.target.textContent = dark ? "Light" : "Dark"; },
+};
+function arrive(item) {
+  let d = devices.find((d) => d.kind === "phone");
+  if (!d) { paired(d = { id: "iphone", name: "iPhone", kind: "phone", state: "Connected" }); }
+  move(d, item, true);
+}
+$("try").onclick = (e) => TRY[e.target.dataset.do]?.(e);
+
+drawDevices();
+</script>
+</html>
