@@ -268,6 +268,7 @@ impl Pen<'_> {
             // Each one is drawn on its own small grid.
             let (grid, width) = match glyph {
                 Glyph::Phone | Glyph::Pc => (32.0, 1.5),
+                Glyph::Gear => (18.0, 1.4),
                 _ => (18.0, 1.75),
             };
             let k = at.w / grid;
@@ -300,17 +301,18 @@ impl Pen<'_> {
                     line((11.5, 3.0), (5.5, 9.0));
                     line((5.5, 9.0), (11.5, 15.0));
                 }
-                Glyph::Sliders => {
-                    let knob = |x: f32, y: f32| {
-                        let e = D2D1_ELLIPSE { point: p(x, y), radiusX: 2.25 * k, radiusY: 2.25 * k };
-                        self.to.DrawEllipse(&e, brush, width, &self.kit.round);
+                Glyph::Gear => {
+                    let on = |degrees: f32, r: f32| {
+                        let (sin, cos) = degrees.to_radians().sin_cos();
+                        (9.0 + r * cos, 9.0 + r * sin)
                     };
-                    line((2.0, 5.5), (8.7, 5.5));
-                    line((13.8, 5.5), (16.0, 5.5));
-                    line((2.0, 12.5), (4.2, 12.5));
-                    line((9.3, 12.5), (16.0, 12.5));
-                    knob(11.25, 5.5);
-                    knob(6.75, 12.5);
+                    for tooth in 0..8 {
+                        let a = tooth as f32 * 45.0;
+                        let edge = [on(a - 13.0, 5.9), on(a - 9.0, 8.0), on(a + 9.0, 8.0), on(a + 13.0, 5.9), on(a + 32.0, 5.9)];
+                        edge.windows(2).for_each(|p| line(p[0], p[1]));
+                    }
+                    let hole = D2D1_ELLIPSE { point: p(9.0, 9.0), radiusX: 2.6 * k, radiusY: 2.6 * k };
+                    self.to.DrawEllipse(&hole, brush, width, &self.kit.round);
                 }
             }
         }
@@ -436,8 +438,9 @@ mod tests {
         let mut blocked = pairing();
         (blocked.setup.firewall, blocked.pending) = (Some(false), Some("notes.md".into()));
         let plain = Page::default();
-        let all: [One; 14] = [
+        let all: [One; 15] = [
             ("two", &two, &filled, Theme::Light, (680, 460), 1.0),
+            ("large", &two, &filled, Theme::Light, (680, 460), 3.0),
             ("two-dark", &two, &filled, Theme::Dark, (680, 500), 1.5),
             ("four", &four, &filled, Theme::Light, (680, 500), 1.0),
             ("four-narrow", &four, &filled, Theme::Light, (340, 700), 1.0),

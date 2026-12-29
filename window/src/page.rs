@@ -96,7 +96,7 @@ pub enum Glyph {
     Plus,
     Close,
     Back,
-    Sliders,
+    Gear,
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -259,9 +259,9 @@ impl Maker<'_> {
     // ---- Paired devices
     fn home(&mut self, view: &View) {
         let (side, w) = (self.side, self.w);
-        let sliders = rect(w - side - 30.0, 18.0, 36.0, 36.0);
+        let gear = rect(w - side - 30.0, 18.0, 36.0, 36.0);
         let pair = self.button_width("Pair") + 18.0;
-        let pair = rect(sliders.x - pair - 8.0, 18.0, pair, 36.0);
+        let pair = rect(gear.x - pair - 8.0, 18.0, pair, 36.0);
         let title = if pair.x - side < self.width("Paired devices", Style::Title) { "Devices" } else { "Paired devices" };
         self.out.text(rect(side, 18.0, pair.x - side, 36.0), title, Style::Title, Color::Ink);
         let top = 72.0;
@@ -293,7 +293,7 @@ impl Maker<'_> {
             self.device(at, d);
         }
         self.add_pair(pair);
-        self.icon(sliders, Glyph::Sliders, 18.0, Act::Settings);
+        self.icon(gear, Glyph::Gear, 20.0, Act::Settings);
 
         let y = top + rows as f32 * (cell_h + gap) - gap + 10.0;
         self.out.text(rect(side, y + (foot - lines) / 2.0, room, lines), below, Style::Text, Color::Ink);
