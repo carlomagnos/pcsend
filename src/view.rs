@@ -743,8 +743,15 @@ mod tests {
     fn phones_show_what_arrives() {
         let dir = tempfile::tempdir().unwrap();
         let mut a = app(dir.path());
-        let phone =
-            |name: &str, away, arrived, now| crate::phone::View { name: name.into(), away, arrived, sent: arrived, waiting: 0, now };
+        let phone = |name: &str, away, arrived, now| crate::phone::View {
+            name: name.into(),
+            away,
+            arrived,
+            sent: arrived,
+            waiting: 0,
+            coming: false,
+            now,
+        };
         a.phones = vec![
             phone("iPhone", false, 3, Some(("IMG_2042.mov".into(), 62, Some(9_500_000)))),
             phone("iPhone 2", true, 0, Some(("IMG_1.mov".into(), 40, None))),

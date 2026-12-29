@@ -9,6 +9,7 @@ use rustls::{ClientConfig, ClientConnection, ServerConfig, ServerConnection, Str
 use serde::{Serialize, de::DeserializeOwned};
 use std::io::{BufReader, ErrorKind, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
@@ -61,6 +62,8 @@ pub struct Conn {
     /// The same secret value on both ends of this TLS session, and only there.
     pub binding: [u8; 32],
     pub sent: u64,
+    /// Counts file data as it arrives.
+    pub got: Arc<AtomicU64>,
 }
 
 fn lost(e: std::io::Error) -> Error {
@@ -89,7 +92,15 @@ macro_rules! finish_handshake {
         let writer = sock.try_clone().map_err(lost)?;
         let sock = Socket { reader: BufReader::with_capacity(WRITE_BUFFER, sock), writer };
         let stream: Box<dyn Stream> = Box::new(StreamOwned::new(tls, sock));
-        Ok(Conn { stream: BufReader::with_capacity(WRITE_BUFFER, stream), sock: copy, out: Vec::new(), peer_fingerprint, binding, sent: 0 })
+        Ok(Conn {
+            stream: BufReader::with_capacity(WRITE_BUFFER, stream),
+            sock: copy,
+            out: Vec::new(),
+            peer_fingerprint,
+            binding,
+            sent: 0,
+            got: Arc::default(),
+        })
     }};
 }
 
@@ -184,13 +195,17 @@ impl Conn {
         if got != len {
             return err(Kind::Interrupted, "connection lost");
         }
-        match head[0] {
-            0 => Ok(Frame::Message(data)),
-            1 => Ok(Frame::Data(data)),
-            2 => Ok(Frame::Message(unpack(&data)?)),
-            3 => Ok(Frame::Data(unpack(&data)?)),
-            _ => err(Kind::Rejected, "unknown message"),
+        let frame = match head[0] {
+            0 => Frame::Message(data),
+            1 => Frame::Data(data),
+            2 => Frame::Message(unpack(&data)?),
+            3 => Frame::Data(unpack(&data)?),
+            _ => return err(Kind::Rejected, "unknown message"),
+        };
+        if let Frame::Data(d) = &frame {
+            self.got.fetch_add(d.len() as u64, Ordering::Relaxed);
         }
+        Ok(frame)
     }
 
     pub fn recv<T: DeserializeOwned>(&mut self) -> Result<T> {

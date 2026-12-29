@@ -1,6 +1,6 @@
 [package]
 name = "pcsend"
-version = "0.10.0"
+version = "0.11.0"
 edition = "2024"
 rust-version = "1.89"
 description = "Send files and folders between your Windows PCs, over your local network or Tailscale"
@@ -44,4 +44,5 @@ codegen-units = 1
 strip = true
 
 [workspace]
-members = ["phone"]
+members = ["phone", "window"]
+default-members = [".", "phone", "window"]

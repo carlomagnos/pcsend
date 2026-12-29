@@ -109,6 +109,8 @@ pub struct View {
     pub waiting: usize,
     /// Name, percent and speed of what is on its way, in either direction.
     pub now: Option<(String, u64, Option<u64>)>,
+    /// That comes from the phone.
+    pub coming: bool,
 }
 
 fn random<const N: usize>() -> [u8; N] {
@@ -227,6 +229,7 @@ impl Phones {
                 arrived: p.finished.len(),
                 sent: p.sent,
                 waiting: p.offered.len(),
+                coming: from.is_some(),
                 now: from.or(to).map(|(name, m)| (name.clone(), m.percent(), m.speed())),
             }
         };
@@ -249,7 +252,7 @@ impl Server {
     fn pair(&self, hello: &[u8]) -> Reply {
         // Another PC's attempt can hold the code for seconds, so never wait for it with the state locked.
         let code = self.state.lock().unwrap().code.clone();
-        let code = code.filter(|c| c.works()).ok_or_else(|| no(403, "Press p in pcsend on the PC to get a code"))?;
+        let code = code.filter(|c| c.works()).ok_or_else(|| no(403, "Get a new code in pcsend on the PC"))?;
         let mut s = self.state.lock().unwrap();
         if s.waiting.len() >= 64 {
             s.waiting.clear();

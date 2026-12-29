@@ -3,7 +3,6 @@
 //! Slow work runs on other threads, which report back with a `Msg`. Only this
 //! file changes what is shown, and `view.rs` draws it.
 
-use crate::config;
 use crate::config::{Config, Peer};
 use crate::door::Door;
 use crate::error::{Error, Kind, Result, err};
@@ -536,16 +535,7 @@ impl App {
     }
 
     fn save_to(&mut self, folder: PathBuf) {
-        let result = service::check_folder(&folder).and_then(|full| {
-            // Finds out now if Windows allows it.
-            staging::create(&full, "try")?;
-            staging::tidy(&full, "try");
-            let mut settings = self.config.settings()?;
-            settings.inbox = (config::downloads().ok().as_ref() != Some(&full)).then(|| full.clone());
-            self.config.save_settings(&settings)?;
-            Ok(full)
-        });
-        match result {
+        match service::save_to(&self.config, &folder) {
             Ok(full) => {
                 self.arrivals = Some(arrivals(&self.config, &full));
                 self.say(Tone::Good, format!("Files are saved to {} from now on", full.display()));
@@ -983,8 +973,15 @@ mod tests {
     #[test]
     fn closing_while_a_phone_sends_asks_once() {
         let (_dir, mut a) = app(&[]);
-        a.phones =
-            vec![phone::View { name: "iPhone".into(), away: false, arrived: 0, sent: 0, waiting: 0, now: Some(("a.mov".into(), 5, None)) }];
+        a.phones = vec![phone::View {
+            name: "iPhone".into(),
+            away: false,
+            arrived: 0,
+            sent: 0,
+            waiting: 0,
+            coming: false,
+            now: Some(("a.mov".into(), 5, None)),
+        }];
         press(&mut a, &[KeyCode::Char('q')]);
         assert!(!a.quit && a.notice.is_some());
         press(&mut a, &[KeyCode::Char('q')]);
@@ -1016,7 +1013,7 @@ mod tests {
     #[test]
     fn phones_are_in_the_list() {
         let (_dir, mut a) = app(&[]);
-        a.phones = vec![phone::View { name: "iPhone".into(), away: false, arrived: 0, sent: 0, waiting: 0, now: None }];
+        a.phones = vec![phone::View { name: "iPhone".into(), away: false, arrived: 0, sent: 0, waiting: 0, coming: false, now: None }];
         press(&mut a, &[KeyCode::Down, KeyCode::Enter]);
         assert!(matches!(&a.screen, Screen::Pick(p) if p.to == "iPhone" && p.want == Want::Files));
         press(&mut a, &[KeyCode::Esc, KeyCode::Down, KeyCode::Down]);

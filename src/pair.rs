@@ -56,6 +56,7 @@ pub struct Code {
 }
 
 impl Code {
+    #[allow(clippy::new_without_default)] // Each one is different.
     pub fn new() -> Code {
         let mut b = [0u8; 8];
         getrandom::fill(&mut b).expect("Windows random generator failed");

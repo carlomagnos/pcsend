@@ -29,7 +29,8 @@ fn command() -> Result<String> {
     Ok(format!("\"{}\" \"%1\"", exe.display()))
 }
 
-fn set(key: &str, name: &str, value: &str) -> Result<()> {
+/// Writes a text to the current user's part of the registry.
+pub fn set(key: &str, name: &str, value: &str) -> Result<()> {
     let (key, name, value) = (wide(key), wide(name), wide(value));
     // SAFETY: all strings end with a zero and outlive the call, and the size is in bytes.
     let code =

@@ -182,11 +182,17 @@ fn elevate(arg: &str) -> Result<()> {
     Ok(())
 }
 
+/// The program with the window, if it is in the same folder.
+pub fn window() -> Option<std::path::PathBuf> {
+    Some(std::env::current_exe().ok()?.with_file_name("pcsend-app.exe")).filter(|p| p.is_file())
+}
+
 /// Opens the app in a new window.
 pub fn open_window() -> Result<()> {
     use windows_sys::Win32::UI::Shell::ShellExecuteW;
     use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-    let exe = wide(&std::env::current_exe().context("cannot find pcsend.exe")?.display().to_string());
+    let exe = window().map_or_else(std::env::current_exe, Ok).context("cannot find pcsend.exe")?;
+    let exe = wide(&exe.display().to_string());
     let none = std::ptr::null();
     // SAFETY: the string ends with a zero and outlives the call.
     let code = unsafe { ShellExecuteW(std::ptr::null_mut(), none, exe.as_ptr(), none, none, SW_SHOWNORMAL) } as usize;
@@ -210,24 +216,35 @@ fn netsh(args: &[&str]) -> bool {
     quiet("netsh").args(["advfirewall", "firewall"]).args(args).stdout(Stdio::null()).status().is_ok_and(|s| s.success())
 }
 
-fn clear_rules(exe: &str) {
+/// The programs that receive: the commands with the terminal app, and the window.
+fn programs() -> Result<Vec<String>> {
+    let exe = std::env::current_exe().context("cannot find pcsend.exe")?;
+    let all = ["pcsend.exe", "pcsend-app.exe"].map(|n| exe.with_file_name(n));
+    Ok(all.into_iter().filter(|p| p.is_file()).map(|p| p.display().to_string()).collect())
+}
+
+fn clear_rules(programs: &[String]) {
     netsh(&["delete", "rule", "name=pcsend LAN"]);
     netsh(&["delete", "rule", "name=pcsend Tailscale"]);
     // Also removes a blocking rule that Windows adds if its dialog was dismissed.
-    netsh(&["delete", "rule", "name=all", "dir=in", &format!("program={exe}")]);
+    for exe in programs {
+        netsh(&["delete", "rule", "name=all", "dir=in", &format!("program={exe}")]);
+    }
 }
 
 pub fn allow_as_admin() -> Result<()> {
-    let exe = std::env::current_exe().context("cannot find pcsend.exe")?.display().to_string();
-    clear_rules(&exe);
-    let program = format!("program={exe}");
-    let rule = |name: &str, from: &str, profile: &str| {
-        netsh(&["add", "rule", name, "dir=in", "action=allow", &program, "enable=yes", from, profile])
-    };
-    if !rule("name=pcsend LAN", "remoteip=localsubnet", "profile=private,domain")
-        || !rule("name=pcsend Tailscale", "remoteip=100.64.0.0/10", "profile=any")
-    {
-        return err(Kind::Setup, "cannot add the firewall rule");
+    let programs = programs()?;
+    clear_rules(&programs);
+    for exe in programs {
+        let program = format!("program={exe}");
+        let rule = |name: &str, from: &str, profile: &str| {
+            netsh(&["add", "rule", name, "dir=in", "action=allow", &program, "enable=yes", from, profile])
+        };
+        if !rule("name=pcsend LAN", "remoteip=localsubnet", "profile=private,domain")
+            || !rule("name=pcsend Tailscale", "remoteip=100.64.0.0/10", "profile=any")
+        {
+            return err(Kind::Setup, "cannot add the firewall rule");
+        }
     }
     // Older versions started at login.
     if starts_at_login() { forget_login_as_admin() } else { Ok(()) }
@@ -238,7 +255,7 @@ fn schtasks(args: &[&str]) -> bool {
 }
 
 pub fn disallow_as_admin() -> Result<()> {
-    clear_rules(&std::env::current_exe().context("cannot find pcsend.exe")?.display().to_string());
+    clear_rules(&programs()?);
     Ok(())
 }
 
@@ -249,6 +266,18 @@ pub fn forget_login_as_admin() -> Result<()> {
 /// True if an older version still starts at login.
 pub fn starts_at_login() -> bool {
     schtasks(&["/query", "/tn", TASK])
+}
+
+/// Saves what arrives in this folder from now on.
+pub fn save_to(config: &Config, folder: &Path) -> Result<std::path::PathBuf> {
+    let full = check_folder(folder)?;
+    // Finds out now if Windows allows it.
+    crate::staging::create(&full, "try")?;
+    crate::staging::tidy(&full, "try");
+    let mut settings = config.settings()?;
+    settings.inbox = (crate::config::downloads().ok().as_ref() != Some(&full)).then(|| full.clone());
+    config.save_settings(&settings)?;
+    Ok(full)
 }
 
 pub fn check_folder(path: &Path) -> Result<std::path::PathBuf> {

@@ -591,6 +591,7 @@ fn receive(conn: &mut Conn, config: &Config, peer: &Peer, req: Offer) -> Result<
         }
     };
     let tidy = staging::Tidy(&inbox);
+    let _arriving = config.arriving(&peer.id, &conn.got, req.bytes);
     let mut staging = Staging::open(&inbox)?;
     // Each item is put together in its own place, and most files go straight there.
     let places: Vec<String> = req.items.iter().map(|_| format!("item-{}", crate::config::random_hex(8))).collect();

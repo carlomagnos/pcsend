@@ -3,7 +3,7 @@
 use crate::error::{Context, Error, Kind, Result, err};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 pub const DEFAULT_PORT: u16 = 47810;
@@ -39,6 +39,26 @@ struct Live {
     peers: Mutex<Vec<Peer>>,
     /// Where this PC receives, once it does. Another program can have the usual port.
     port: AtomicU16,
+    /// What PCs are sending here now.
+    coming: Mutex<Vec<Coming>>,
+}
+
+/// Something that a PC is sending here.
+#[derive(Clone)]
+pub struct Coming {
+    /// Id of the PC.
+    pub from: String,
+    pub got: Arc<AtomicU64>,
+    pub total: u64,
+}
+
+/// Ends when the transfer does, however that happens.
+pub struct Arriving(Config, Arc<AtomicU64>);
+
+impl Drop for Arriving {
+    fn drop(&mut self) {
+        self.0.live.coming.lock().unwrap().retain(|c| !Arc::ptr_eq(&c.got, &self.1));
+    }
 }
 
 #[derive(Clone)]
@@ -88,6 +108,16 @@ impl Config {
 
     pub fn at(home: PathBuf) -> Config {
         Config { home, live: Arc::default() }
+    }
+
+    pub fn coming(&self) -> Vec<Coming> {
+        self.live.coming.lock().unwrap().clone()
+    }
+
+    /// Shows a transfer as coming until the result is dropped.
+    pub fn arriving(&self, from: &str, got: &Arc<AtomicU64>, total: u64) -> Arriving {
+        self.live.coming.lock().unwrap().push(Coming { from: from.into(), got: got.clone(), total });
+        Arriving(self.clone(), got.clone())
     }
 
     pub fn receives_on(&self, port: u16) {

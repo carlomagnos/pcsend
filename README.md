@@ -15,7 +15,7 @@ Sent 1 file (2.5 MB) to laptop over lan in 0.1 s.
 - **No app on the phone.** Scan a QR code and choose photos or files.
 - **Private.** Everything you send is encrypted, and only phones and PCs you paired can send. Pairing ends when pcsend closes.
 - **Reliable.** Every file is checked on arrival, and interrupted transfers continue where they stopped.
-- **An app in your terminal.** Run `pcsend` to pair, choose files and watch progress without typing commands.
+- **A small Windows app.** Click a device and choose files, or drop them on it. There is also an app for the terminal.
 - **Made for scripts and AI agents.** Commands ask no questions, can print JSON, and have clear exit codes.
 
 > **Status:** early version. Keep a separate backup of anything important.
@@ -24,17 +24,29 @@ Sent 1 file (2.5 MB) to laptop over lan in 0.1 s.
 
 You need 64-bit Windows 10 or 11.
 
-Download `pcsend-windows-x64.zip` from [Releases](https://github.com/carlomagnos/pcsend/releases) and unzip it to a folder in your `PATH`, on both PCs. Keep the three programs together. The program is not code-signed, so Windows may warn you the first time you run it.
+Download `pcsend-windows-x64.zip` from [Releases](https://github.com/carlomagnos/pcsend/releases) and unzip it to a folder in your `PATH`, on both PCs. Keep the programs together. The program is not code-signed, so Windows may warn you the first time you run it.
 
 Or build it with [Rust](https://rustup.rs) 1.89 or newer:
 
 ```powershell
-cargo install --git https://github.com/carlomagnos/pcsend
+cargo install --git https://github.com/carlomagnos/pcsend pcsend pcsend-window
 ```
 
 ## The app
 
-Run `pcsend` without a command on both PCs:
+Open `pcsend-app.exe` on both PCs:
+
+1. If it says that Windows blocks other devices, click **Allow** and approve it. Do this once on each PC.
+2. Type the code that one PC shows on the other. For a phone, scan the QR code.
+3. Click a device and choose files, or drop files and folders on it. Its square fills up while they are sent.
+
+Closing the window keeps your devices connected. Use the icon next to the clock to open it again, or to quit and disconnect. A notification tells you when something arrived, and can show it in its folder.
+
+You can also copy files in Explorer and press `Ctrl+Alt+S` in any app, then choose a device.
+
+## The terminal app
+
+Run `pcsend` without a command on both PCs. Only one of the two apps can be open at a time. Then:
 
 1. Press `s`, choose **Allow in the firewall**, and approve it. Do this once on each PC.
 2. Press `p` on both. Type the code that one shows on the other.
@@ -50,7 +62,7 @@ In settings, turn on **Right-click menu in Explorer**. Then right-click files or
 
 ## Phones
 
-1. In the app, press `p`. It shows a code, a QR code and a link.
+1. In the app, click **Pair**, or press `p` in the terminal. It shows a QR code and a code.
 2. On the phone, scan the QR code to connect. Or open the link and type the code.
 3. Choose photos, videos or files. They arrive in `Downloads` on the PC.
 
@@ -101,7 +113,7 @@ Found a security problem? Please report it privately through the repo's Security
 |---|---|
 | The other PC is offline | Is pcsend open there? `pcsend firewall --status` lists firewall and network problems |
 | LAN does not work, Tailscale does | The network is probably marked Public. If you trust it, set it to Private in Windows Settings |
-| You use another firewall or a VPN | Allow `pcsend.exe` in the firewall, and local network sharing in the VPN |
+| You use another firewall or a VPN | Allow `pcsend-app.exe` and `pcsend.exe` in the firewall, and local network sharing in the VPN |
 | PCs do not find each other | `--address <ip>` on `pair` or `send` |
 
 Settings and logs are in `%USERPROFILE%\.pcsend`.

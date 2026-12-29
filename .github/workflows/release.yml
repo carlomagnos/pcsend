@@ -32,7 +32,7 @@ jobs:
         run: |
           New-Item -ItemType Directory dist | Out-Null
           $zip = "pcsend-windows-x64.zip"
-          Compress-Archive target/release/pcsend.exe, target/release/send.exe, target/release/pcsend-open.exe, README.md, LICENSE "dist/$zip"
+          Compress-Archive target/release/pcsend-app.exe, target/release/pcsend.exe, target/release/send.exe, target/release/pcsend-open.exe, README.md, LICENSE "dist/$zip"
           $hash = (Get-FileHash "dist/$zip" -Algorithm SHA256).Hash.ToLower()
           "$hash  $zip" | Set-Content "dist/$zip.sha256"
       - uses: actions/upload-artifact@v7

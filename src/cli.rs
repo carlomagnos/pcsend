@@ -140,7 +140,11 @@ fn in_terminal() -> bool {
 
 pub fn main() -> i32 {
     if std::env::args_os().len() == 1 && in_terminal() {
-        let done = Config::open().and_then(|c| app::run(c, vec![]));
+        let done = Config::open().and_then(|c| match door::knock(&c)? {
+            // Only one can be open, so that one comes to the front.
+            Some(open) => door::ask(open, &Call::Open(vec![]), |_| {}).map(drop),
+            None => app::run(c, vec![]),
+        });
         return finish(false, done.and_then(|_| output(json!({}), "")));
     }
     let wants_json = std::env::args().any(|a| a == "--json");
