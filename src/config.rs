@@ -3,7 +3,7 @@
 use crate::error::{Context, Error, Kind, Result, err};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 pub const DEFAULT_PORT: u16 = 47810;
@@ -14,6 +14,9 @@ pub struct Settings {
     /// Where files that others send arrive.
     pub inbox: Option<PathBuf>,
     pub port: Option<u16>,
+    /// The window does not accept files.
+    #[serde(default)]
+    pub send_only: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -41,6 +44,8 @@ struct Live {
     port: AtomicU16,
     /// What PCs are sending here now.
     coming: Mutex<Vec<Coming>>,
+    /// Files that others send are refused.
+    send_only: AtomicBool,
 }
 
 /// Something that a PC is sending here.
@@ -118,6 +123,14 @@ impl Config {
     pub fn arriving(&self, from: &str, got: &Arc<AtomicU64>, total: u64) -> Arriving {
         self.live.coming.lock().unwrap().push(Coming { from: from.into(), got: got.clone(), total });
         Arriving(self.clone(), got.clone())
+    }
+
+    pub fn set_send_only(&self, on: bool) {
+        self.live.send_only.store(on, Ordering::SeqCst);
+    }
+
+    pub fn send_only(&self) -> bool {
+        self.live.send_only.load(Ordering::SeqCst)
     }
 
     pub fn receives_on(&self, port: u16) {

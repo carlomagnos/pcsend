@@ -2,7 +2,7 @@
 //!
 //! Slow work runs on other threads. When something changed, the window is woken and asks for a `View`.
 
-use pcsend::config::{Config, Peer};
+use pcsend::config::{Config, Peer, Settings};
 use pcsend::door::Door;
 use pcsend::error::{Error, Kind, Result};
 use pcsend::look::{self, Meter};
@@ -53,6 +53,7 @@ pub struct Setup {
     pub inbox: PathBuf,
     /// Not known at first, because asking Windows takes a while.
     pub firewall: Option<bool>,
+    pub receive: bool,
     pub menu: bool,
     /// An older version still starts at login.
     pub old_login: bool,
@@ -139,7 +140,9 @@ impl Core {
         let receiver = service::Receiver::start(&config);
         let deaf = receiver.as_ref().err().map(|e| (format!("Other PCs cannot send here: {e}"), true, Instant::now()));
         let inbox = config.inbox()?;
-        let state = State { notice: deaf, setup: Setup { shortcut, inbox, ..Setup::default() }, ..State::default() };
+        let receive = !config.settings()?.send_only;
+        config.set_send_only(!receive);
+        let state = State { notice: deaf, setup: Setup { shortcut, inbox, receive, ..Setup::default() }, ..State::default() };
         let core = Arc::new(Core {
             config,
             state: Mutex::new(state),
@@ -163,6 +166,7 @@ impl Core {
                 let _ = menu::add();
             }
             c.look_at_setup();
+            c.allow();
         });
         core.spawn(|c| {
             let (mut second, mut shown) = (Instant::now(), None::<View>);
@@ -576,6 +580,25 @@ impl Core {
         let mut s = self.state();
         (s.setup.firewall, s.setup.warnings, s.setup.menu, s.setup.old_login) = (Some(firewall), warnings, menu, old_login);
         s.setup.busy = false;
+    }
+
+    /// Lets other devices reach this PC. Windows asks for approval once, and not again after that.
+    pub fn allow(self: &Arc<Self>) {
+        if self.state().setup.firewall == Some(false) {
+            self.change(service::allow);
+        }
+    }
+
+    pub fn receive(self: &Arc<Self>, on: bool) {
+        let saved = self.config.settings().and_then(|s| self.config.save_settings(&Settings { send_only: !on, ..s }));
+        if let Err(e) = saved {
+            return self.say(capital(&e.message), true);
+        }
+        self.config.set_send_only(!on);
+        self.state().setup.receive = on;
+        if on {
+            self.allow();
+        }
     }
 
     /// Changes something in Windows, which can ask for admin approval first.

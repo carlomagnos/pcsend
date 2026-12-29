@@ -43,7 +43,7 @@ const TRAY: u32 = WM_APP + 2;
 const OPEN: usize = 1;
 const QUIT: usize = 2;
 const HOTKEY: i32 = 1;
-const SIZE: (f32, f32) = (680.0, 500.0);
+const SIZE: (f32, f32) = (680.0, 460.0);
 const SMALLEST: (f32, f32) = (340.0, 400.0);
 
 struct Ui {
@@ -272,15 +272,10 @@ fn act(hwnd: HWND, act: Act) {
             }
         }
         Act::Forget => drop(c.take_pending()),
-        Act::OpenFolder => {
-            let _ = std::fs::create_dir_all(c.view().setup.inbox);
-            if std::process::Command::new("explorer.exe").arg(c.view().setup.inbox).spawn().is_err() {
-                c.say("Can’t open the folder", true);
-            }
-        }
         Act::ChangeFolder => choose(hwnd, true).into_iter().take(1).for_each(|f| c.save_to(f)),
         Act::Menu(on) => c.change(if *on { menu::add } else { menu::remove }),
-        Act::Firewall(on) => c.change(if *on { service::allow } else { service::disallow }),
+        Act::Receive(on) => c.receive(*on),
+        Act::Allow => c.allow(),
         Act::ForgetLogin => c.change(service::forget_login),
         Act::Settings | Act::Help | Act::Code | Act::ByAddress | Act::Address => {}
     }

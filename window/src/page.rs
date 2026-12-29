@@ -28,7 +28,7 @@ impl Rect {
     }
 }
 
-const BLOCKED: &str = "Windows blocks other devices until you allow pcsend.";
+const BLOCKED: &str = "Windows blocks other devices until you approve pcsend.";
 
 /// Everything that can be clicked.
 #[derive(Clone, PartialEq, Debug)]
@@ -48,10 +48,11 @@ pub enum Act {
     ByAddress,
     Address,
     Forget,
-    OpenFolder,
     ChangeFolder,
     Menu(bool),
-    Firewall(bool),
+    Receive(bool),
+    /// Asks Windows again to let other devices in.
+    Allow,
     ForgetLogin,
 }
 
@@ -265,24 +266,16 @@ impl Maker<'_> {
         self.out.text(rect(side, 18.0, pair.x - side, 36.0), title, Style::Title, Color::Ink);
         let top = 72.0;
 
-        // What is below the squares.
-        let blocked = view.setup.firewall == Some(false);
-        let below = match (&view.pending, &view.notice) {
-            (Some(files), _) => format!("{files}. Click a device to send."),
-            (_, Some((text, _))) => text.clone(),
-            _ if blocked => BLOCKED.into(),
-            _ => "Click a device to send files, or drop them on it.".into(),
+        // The row below the squares only says something when there is something to say.
+        let (below, cancel) = match (&view.pending, &view.notice) {
+            (Some(files), _) => (format!("{files}. Click a device to send."), true),
+            (_, Some((text, _))) => (text.clone(), false),
+            _ if !view.setup.receive => ("Only sending. Receive files is off in settings.".into(), false),
+            _ => (String::new(), false),
         };
-        let color = if view.pending.is_some() || view.notice.is_some() || blocked { Color::Ink } else { Color::Second };
-        let folder = view.setup.inbox.file_name().map(|n| n.to_string_lossy().into_owned()).filter(|n| n.chars().count() < 18);
-        let (label, act) = match &view.pending {
-            Some(_) => ("Cancel".to_string(), Act::Forget),
-            None if blocked && view.notice.is_none() => ("Allow".to_string(), Act::Firewall(true)),
-            None => (format!("Open {}", folder.unwrap_or("folder".into())), Act::OpenFolder),
-        };
-        let button = self.button_width(&label);
+        let button = if cancel { self.button_width("Cancel") } else { 0.0 };
         let room = (w - 2.0 * side - button - 16.0).max(80.0);
-        let lines = (self.measure)(&below, Style::Text, room).1.ceil();
+        let lines = if below.is_empty() { 0.0 } else { (self.measure)(&below, Style::Text, room).1.ceil() };
         let foot = lines.max(34.0);
 
         let n = view.devices.len().max(1);
@@ -293,7 +286,7 @@ impl Maker<'_> {
         let cell_w = ((room_w + gap) / columns as f32 - gap).min(400.0);
         // A square with a button needs room for one more line.
         let buttons = view.devices.iter().any(|d| d.retry || d.moving.is_some_and(|m| m.can_stop));
-        let free = self.h - top - foot - 32.0;
+        let free = self.h - top - foot - 20.0;
         let cell_h = ((free + gap) / rows as f32 - gap).clamp(if buttons { 200.0 } else { 160.0 }, 340.0);
         for (i, d) in view.devices.iter().enumerate() {
             let at = rect(side + (i % columns) as f32 * (cell_w + gap), top + (i / columns) as f32 * (cell_h + gap), cell_w, cell_h);
@@ -302,10 +295,12 @@ impl Maker<'_> {
         self.add_pair(pair);
         self.icon(sliders, Glyph::Sliders, 18.0, Act::Settings);
 
-        let y = top + rows as f32 * (cell_h + gap) - gap + 14.0;
-        self.out.text(rect(side, y + (foot - lines) / 2.0, room, lines), below, Style::Text, color);
-        self.button(rect(w - side - button, y + (foot - 34.0) / 2.0, button, 34.0), &label, act);
-        self.out.height = y + foot + 18.0;
+        let y = top + rows as f32 * (cell_h + gap) - gap + 10.0;
+        self.out.text(rect(side, y + (foot - lines) / 2.0, room, lines), below, Style::Text, Color::Ink);
+        if cancel {
+            self.button(rect(w - side - button, y + (foot - 34.0) / 2.0, button, 34.0), "Cancel", Act::Forget);
+        }
+        self.out.height = y + foot + 10.0;
     }
 
     fn add_pair(&mut self, at: Rect) {
@@ -385,9 +380,9 @@ impl Maker<'_> {
         if let Some(files) = &view.pending {
             y = self.paragraph(x, y, room, &format!("{files}. Pair a device to send."), Style::Strong, Color::Ink) + 18.0;
         }
-        if view.setup.firewall == Some(false) {
+        if view.setup.firewall == Some(false) && !view.setup.busy {
             y = self.paragraph(x, y, room, BLOCKED, Style::Strong, Color::Ink) + 10.0;
-            self.button(rect(x, y, self.button_width("Allow"), 34.0), "Allow", Act::Firewall(true));
+            self.button(rect(x, y, self.button_width("Try again"), 34.0), "Try again", Act::Allow);
             y += 54.0;
         }
         if !p.qr.is_empty() {
@@ -469,17 +464,15 @@ impl Maker<'_> {
         let (next, middle) = row(self, y, true, "Save files to", &s.inbox.display().to_string(), change);
         self.button(rect(end - change, middle - 17.0, change, 34.0), "Change", Act::ChangeFolder);
         y = next;
+        let about = match s.receive {
+            true => "Paired devices can send files to this PC.",
+            false => "This PC only sends. Files from other devices are refused.",
+        };
+        let (next, middle) = row(self, y, false, "Receive files", about, 44.0);
+        self.switch(end, middle, s.receive, false, Act::Receive(!s.receive));
+        y = next;
         let (next, middle) = row(self, y, false, "Right-click menu in Explorer", "Adds Send with pcsend to files and folders.", 44.0);
         self.switch(end, middle, s.menu, s.busy, Act::Menu(!s.menu));
-        y = next;
-        let on = s.firewall.unwrap_or(false);
-        let about = match s.firewall {
-            None => "Asking Windows",
-            Some(true) => "Other devices can reach this PC while pcsend is open.",
-            Some(false) => "Turn this on so other devices can reach this PC. Windows asks for admin approval.",
-        };
-        let (next, middle) = row(self, y, false, "Allowed in the firewall", about, 44.0);
-        self.switch(end, middle, on, s.busy || s.firewall.is_none(), Act::Firewall(!on));
         y = next;
         let about = match s.shortcut {
             true => "Copy files in Explorer, press Ctrl+Alt+S in any app, then choose a device.",
@@ -602,7 +595,14 @@ pub mod tests {
     }
 
     pub fn home(devices: Vec<Device>) -> View {
-        let setup = Setup { inbox: r"C:\Users\you\Downloads".into(), firewall: Some(true), menu: true, shortcut: true, ..Setup::default() };
+        let setup = Setup {
+            inbox: r"C:\Users\you\Downloads".into(),
+            firewall: Some(true),
+            receive: true,
+            menu: true,
+            shortcut: true,
+            ..Setup::default()
+        };
         View { devices, setup, ..View::default() }
     }
 

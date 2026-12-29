@@ -338,6 +338,7 @@ impl Server {
         match kind {
             // A new file: its size, when it was changed, and its name.
             1 if phone.uploads.contains_key(&number) => Ok(vec![]),
+            1 if self.config.send_only() => Err(no(403, "The PC does not receive files now")),
             1 => {
                 let (modified, name) = data.split_first_chunk().ok_or_else(bad)?;
                 // The page sends one at a time, so others were given up.
@@ -638,6 +639,18 @@ mod tests {
         assert_eq!(names, [".._.._a_b_.txt", "IMG_1 (2).mov", "IMG_1.mov"]);
         assert!(!inbox.join("IMG_1 (3).mov").exists());
         assert!(!inbox.join(".pcsend").exists(), "nothing is unfinished");
+    }
+
+    #[test]
+    fn a_pc_that_only_sends_refuses_files_from_phones() {
+        let (_dir, phones, port, inbox, code) = start();
+        let (mut b, _) = Browser::pair(port, &code.digits);
+        phones.server.config.set_send_only(true);
+        assert_eq!(b.say(1, 1, 5, &[&[0; 8][..], b"a.txt"].concat()), 403);
+        assert!(!inbox.exists());
+        phones.server.config.set_send_only(false);
+        b.send(1, "a.txt", b"hello");
+        assert_eq!(std::fs::read(inbox.join("a.txt")).unwrap(), b"hello");
     }
 
     #[test]

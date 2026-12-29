@@ -579,6 +579,9 @@ fn receive(conn: &mut Conn, config: &Config, peer: &Peer, req: Offer) -> Result<
     if req.version != VERSION {
         return err(Kind::Rejected, "the PCs have different pcsend versions. Update both");
     }
+    if config.send_only() {
+        return err(Kind::Rejected, "it does not receive files now. Turn on Receive files there, in settings");
+    }
     req.items.iter().try_for_each(|(name, _)| paths::check_name(name))?;
     let inbox = config.inbox()?;
     std::fs::create_dir_all(&inbox).context(format!("cannot create {}", inbox.display()))?;

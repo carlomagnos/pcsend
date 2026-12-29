@@ -428,14 +428,16 @@ mod tests {
         };
         let keys = Page { focus: Some(Act::Choose("a".into())), keyboard: true, ..Page::default() };
         let settings = Page { settings: true, ..Page::default() };
+        let mut only = one.clone();
+        only.setup.receive = false;
         let contrast = Theme::Contrast([0, 0x00ffff, 0xffff00]);
         type One<'a> = (&'a str, &'a View, &'a Page, Theme, (u32, u32), f32);
         let start = pairing();
         let mut blocked = pairing();
         (blocked.setup.firewall, blocked.pending) = (Some(false), Some("notes.md".into()));
         let plain = Page::default();
-        let all: [One; 12] = [
-            ("two", &two, &filled, Theme::Light, (680, 500), 1.0),
+        let all: [One; 14] = [
+            ("two", &two, &filled, Theme::Light, (680, 460), 1.0),
             ("two-dark", &two, &filled, Theme::Dark, (680, 500), 1.5),
             ("four", &four, &filled, Theme::Light, (680, 500), 1.0),
             ("four-narrow", &four, &filled, Theme::Light, (340, 700), 1.0),
@@ -445,6 +447,8 @@ mod tests {
             ("pair-help-dark", &start, &typing, Theme::Dark, (680, 560), 1.0),
             ("pair-narrow", &start, &typing, Theme::Light, (340, 800), 1.0),
             ("settings", &one, &settings, Theme::Light, (680, 500), 1.0),
+            ("only-sending", &only, &plain, Theme::Light, (680, 460), 1.0),
+            ("settings-off", &only, &settings, Theme::Dark, (680, 460), 1.0),
             ("blocked", &blocked, &plain, Theme::Light, (680, 540), 1.0),
             ("contrast", &two, &filled, contrast, (680, 500), 1.0),
         ];

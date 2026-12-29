@@ -36,11 +36,13 @@ cargo install --git https://github.com/carlomagnos/pcsend pcsend pcsend-window
 
 Open `pcsend-app.exe` on both PCs:
 
-1. If it says that Windows blocks other devices, click **Allow** and approve it. Do this once on each PC.
+1. Windows asks once to approve pcsend, so other devices can reach the PC. Choose **Yes**.
 2. Type the code that one PC shows on the other. For a phone, scan the QR code.
 3. Click a device and choose files, or drop files and folders on it. Its square fills up while they are sent.
 
 Closing the window keeps your devices connected. Use the icon next to the clock to open it again, or to quit and disconnect. A notification tells you when something arrived, and can show it in its folder.
+
+To only send from a PC, turn off **Receive files** in settings.
 
 You can also copy files in Explorer and press `Ctrl+Alt+S` in any app, then choose a device.
 
