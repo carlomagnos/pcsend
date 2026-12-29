@@ -4,7 +4,7 @@ pcsend sends files and folders to another PC you own, over LAN or Tailscale. It 
 
 ## Scope
 
-The app, and the commands `send`, `devices`, `menu`, `pair` and `receive`, on 64-bit Windows.
+The app, and the commands `send`, `text`, `devices`, `menu`, `pair` and `firewall`, on 64-bit Windows.
 
 Not included: syncing folders, Git history, macOS and Linux. An earlier version synced projects too. It was removed because Git and GitHub do that well, and it was the only part that could change or delete existing files. Commit `c0439ef` is the last one that has it.
 
@@ -39,6 +39,18 @@ Each file or folder that is named is one item:
 Small files travel in batches. Data is compressed when that helps. Both versions of a changed file are cut where their content says so, so an insertion only changes the pieces around it.
 
 An interrupted transfer keeps what arrived, and the next one continues from there. That includes a large file that was cut off, whose whole content is verified at the end.
+
+## Text
+
+A text is two strings: the plain text, and the same with its formatting as HTML, if it had any. That is what Windows and phones keep when something is copied, so sending both keeps the format. pcsend only hands the HTML on. It never shows it.
+
+- `clip.rs` reads and writes the Windows clipboard, only when the person presses a key. The address of the page that text was copied from is not sent.
+- Between PCs it is one message, `Request::Text`. It was added at the end, so files still work with version 0.8.
+- What arrives is in `Config`, in memory, the newest 30. Saving turns the HTML into Markdown.
+- Terminals type what is pasted. On the home screen letters are commands, so many different letters at once are taken as a paste. It is sent only if it matches the clipboard.
+- The page cannot use the browser's clipboard functions without HTTPS. Copying selects one word during the tap, and the `copy` event replaces it with the real text.
+- Pasted text is sent exactly as it was copied. If it was changed in the page, the page sends what the box has.
+- Tests set `PCSEND_OWN_CLIPBOARD`, which gives them a window station with a clipboard of its own.
 
 ## The app
 
@@ -96,6 +108,7 @@ It opens when pcsend is run without a command in a terminal, or when `send` gets
 | `staging.rs` | Where incoming files are put together |
 | `delta.rs` | Finds the changed pieces of large files |
 | `files.rs`, `paths.rs` | Reading and hashing, safe paths, names that look like secrets |
+| `text.rs`, `clip.rs` | Text, and the Windows clipboard |
 | `menu.rs` | Send with pcsend in Explorer |
 | `build.rs`, `assets/` | The logo and program icons. `assets/icon.py` draws them |
 | `door.rs` | Lets commands use the open app |

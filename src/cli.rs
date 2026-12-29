@@ -5,10 +5,11 @@ use crate::door::{self, Answer, Call, Door};
 use crate::error::{Error, Kind, Result, err};
 use crate::look::{self, DONE, OFF, ON, Paint, Progress, paint, plural, size};
 use crate::phone::{self, Phones};
-use crate::{app, menu, net, old, pair, send, service, staging};
+use crate::text::{self, Text};
+use crate::{app, clip, menu, net, old, pair, send, service, staging};
 use clap::{Args, Parser, Subcommand};
 use serde_json::{Value, json};
-use std::io::{IsTerminal, Write};
+use std::io::{IsTerminal, Read, Write};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -44,6 +45,8 @@ struct Cli {
 enum Cmd {
     /// Send files or folders to a connected PC
     Send(SendArgs),
+    /// Send text to a connected PC, ready to paste there. Use - to read it from another command
+    Text(TextArgs),
     /// List connected PCs and whether they are online
     Devices,
     /// Add "Send with pcsend" to the right-click menu in Explorer
@@ -72,6 +75,18 @@ struct SendArgs {
     /// Also send files inside folders that look like secrets, such as .env
     #[arg(long)]
     include_secrets: bool,
+    /// Address of the other PC, if it is not found automatically
+    #[arg(long, value_name = "IP")]
+    address: Option<String>,
+}
+
+#[derive(Args)]
+struct TextArgs {
+    /// The text, or - to read it from standard input
+    #[arg(allow_hyphen_values = true)]
+    text: String,
+    /// Name of the paired PC
+    device: String,
     /// Address of the other PC, if it is not found automatically
     #[arg(long, value_name = "IP")]
     address: Option<String>,
@@ -158,6 +173,7 @@ pub fn main() -> i32 {
     };
     let result = Config::open().and_then(|c| match cli.command {
         Cmd::Send(a) => run_send(&c, a, cli.json),
+        Cmd::Text(a) => run_text(&c, a),
         Cmd::Menu(a) => run_menu(a),
         Cmd::Devices => list_devices(&c),
         Cmd::Pair(a) => run_pair(&c, a, cli.json),
@@ -300,6 +316,24 @@ fn run_send(config: &Config, mut a: SendArgs, json: bool) -> Result<Output> {
     )
 }
 
+fn run_text(config: &Config, a: TextArgs) -> Result<Output> {
+    let mut plain = a.text;
+    if plain == "-" {
+        let mut data = vec![];
+        let read = std::io::stdin().take(text::LONGEST as u64 + 1).read_to_end(&mut data);
+        read.map_err(|e| Error::new(Kind::Source, format!("cannot read the text: {e}")))?;
+        plain = String::from_utf8(data).map_err(|_| Error::new(Kind::Source, "the text is not UTF-8"))?;
+        plain = plain.trim_start_matches('\u{feff}').to_string();
+    }
+    let text = Text::new(plain, None);
+    text.check()?;
+    let bytes = text.plain.len();
+    let call = Call::Text { text, to: a.device, address: a.address };
+    let Answer::TextSent(device, via) = door::ask(app(config)?, &call, |_| {})? else { return Err(strange()) };
+    let say = format!("{}Text sent to {device}. Press c in pcsend there to copy it", dot(Paint::Good, DONE));
+    output(json!({"device": device, "via": via, "bytes": bytes}), say)
+}
+
 fn run_pair(config: &Config, a: PairArgs, json: bool) -> Result<Output> {
     if a.list {
         return list_devices(config);
@@ -440,11 +474,28 @@ fn forget_keys() -> Result<()> {
     Ok(())
 }
 
-/// True if the person pressed Enter during a short wait.
-fn pressed_enter() -> Result<bool> {
+/// True if the person pressed Enter during a short wait. Also says when text arrives, and copies it.
+fn pressed_enter(config: &Config, seen: &mut u64) -> Result<bool> {
     use ratatui::crossterm::event::{Event, KeyCode, KeyEventKind, poll, read};
-    Ok(poll(Duration::from_millis(300)).map_err(failed)?
-        && matches!(read().map_err(failed)?, Event::Key(k) if k.kind == KeyEventKind::Press && matches!(k.code, KeyCode::Enter | KeyCode::Esc)))
+    let texts = config.texts();
+    if let Some(new) = texts.first().filter(|t| t.id > *seen) {
+        *seen = new.id;
+        println!("{}Text from {}. Press c to copy it", dot(Paint::Good, DONE), new.from);
+    }
+    if !poll(Duration::from_millis(300)).map_err(failed)? {
+        return Ok(false);
+    }
+    let Event::Key(k) = read().map_err(failed)? else { return Ok(false) };
+    if k.kind == KeyEventKind::Press
+        && k.code == KeyCode::Char('c')
+        && let Some(new) = texts.first()
+    {
+        match clip::write(&new.text) {
+            Ok(()) => println!("Copied. Paste it anywhere"),
+            Err(e) => println!("{e}"),
+        }
+    }
+    Ok(k.kind == KeyEventKind::Press && matches!(k.code, KeyCode::Enter | KeyCode::Esc))
 }
 
 /// Receives from a PC, and lets commands in other windows send to it, until either side ends it.
@@ -456,9 +507,9 @@ fn stay_with_pc(config: &Config, door: &Door, peer: &Peer) -> Result<()> {
     println!("To send, open another window and run: {}", paint(Paint::Accent, format!("pcsend send <file> {}", peer.name)));
     println!("Keep this open. Press Enter to disconnect");
     let mut known = send::arrived(config, &inbox);
-    let mut sure = false;
+    let (mut sure, mut seen) = (false, 0);
     loop {
-        let enter = pressed_enter()?;
+        let enter = pressed_enter(config, &mut seen)?;
         let now = send::arrived(config, &inbox);
         for (name, ..) in now.iter().filter(|n| known.iter().all(|k| (&k.0, k.1) != (&n.0, n.1))) {
             println!("{}{name} arrived", dot(Paint::Good, DONE));
@@ -484,7 +535,7 @@ fn stay(config: &Config, phones: &Phones, name: &str, live: bool) -> Result<()> 
     println!("{}{} is connected", dot(Paint::Good, ON), paint(Paint::Bold, name));
     println!("Its files arrive in {}", config.inbox()?.display());
     println!("Keep this open. Press Enter to disconnect");
-    let (mut arrived, mut line) = (0, String::new());
+    let (mut arrived, mut line, mut seen) = (0, String::new(), 0);
     loop {
         let view = phones.list().into_iter().find(|p| p.name == name);
         let count = view.as_ref().map_or(0, |v| v.arrived);
@@ -500,7 +551,7 @@ fn stay(config: &Config, phones: &Phones, name: &str, live: bool) -> Result<()> 
             eprint!("{}", now.chars().take(70).collect::<String>());
         }
         (arrived, line) = (count, now);
-        if pressed_enter()? {
+        if pressed_enter(config, &mut seen)? {
             if live {
                 eprint!("\r\x1b[K");
             }
@@ -546,6 +597,17 @@ fn hold(config: &Config) -> Result<Output> {
     let _receiver = service::Receiver::start(config)?;
     old::clean(config);
     println!("{}", json!({"ready": true}));
+    let texts = config.clone();
+    std::thread::spawn(move || {
+        let mut seen = 0;
+        loop {
+            for t in texts.texts().iter().rev().filter(|t| t.id > seen) {
+                println!("{}", json!({"text": t.text.plain, "html": t.text.html, "from": t.from}));
+            }
+            seen = texts.texts().first().map_or(0, |t| t.id);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    });
     let _ = std::io::stdin().read_line(&mut String::new());
     pair::leave(config);
     output(json!({}), "")

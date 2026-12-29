@@ -1,6 +1,6 @@
 ---
 name: pcsend
-description: Send files or folders to another of the user's Windows PCs with the pcsend CLI. Use when asked to send, copy or move something to another PC, or to check whether that PC is online.
+description: Send files, folders or text to another of the user's Windows PCs with the pcsend CLI. Use when asked to send, copy or move something to another PC, or to check whether that PC is online.
 ---
 # pcsend
 
@@ -10,6 +10,7 @@ Always add `--json`. The last line of output is one JSON object.
 |---|---|
 | Find the PC's name, and whether it is online | `pcsend devices --json` |
 | Send files or folders to its inbox | `pcsend send <files> --to <device> --json` |
+| Send text the user can paste there | `pcsend text "<text>" <device> --json`, or `-` as the text to read standard input |
 
 ## Rules
 

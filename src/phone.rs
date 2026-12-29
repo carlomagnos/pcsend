@@ -7,6 +7,7 @@ use crate::config::{Config, random_hex};
 use crate::error::{Context, Error, Kind, Result, err};
 use crate::look::Meter;
 use crate::pair::Code;
+use crate::text::Text;
 use crate::{files, net, paths, send, staging, transfer};
 use pcsend_phone::{HEAD, Pending, SESSION, Session, answer};
 use std::collections::{HashMap, HashSet};
@@ -72,7 +73,11 @@ struct Phone {
     uploads: HashMap<u32, Upload>,
     finished: HashSet<u32>,
     offered: Vec<Offered>,
-    /// How many files were offered, and how many of them arrived.
+    /// Texts for the phone: a number, the length of the plain text, and the data.
+    texts: Vec<(u32, usize, Arc<Vec<u8>>)>,
+    /// Texts that came from it.
+    heard: HashSet<u32>,
+    /// How many files and texts were offered, and how many files arrived.
     count: u32,
     sent: usize,
 }
@@ -107,6 +112,8 @@ pub struct View {
     pub arrived: usize,
     pub sent: usize,
     pub waiting: usize,
+    /// Texts it did not get yet.
+    pub texts: usize,
     /// Name, percent and speed of what is on its way, in either direction.
     pub now: Option<(String, u64, Option<u64>)>,
 }
@@ -212,6 +219,18 @@ impl Phones {
         Ok(())
     }
 
+    /// Lets a phone have this text. It gets it the next time its page asks.
+    pub fn offer_text(&self, phone: &str, text: Text) -> Result<()> {
+        let mut s = self.server.state.lock().unwrap();
+        let Some(p) = s.phones.values_mut().find(|p| p.name == phone) else {
+            return err(Kind::DeviceOffline, format!("{phone} is no longer connected"));
+        };
+        p.count += 1;
+        let data = [text.plain.as_bytes(), text.html.as_deref().unwrap_or("").as_bytes()].concat();
+        p.texts.push((p.count, text.plain.len(), data.into()));
+        Ok(())
+    }
+
     pub fn disconnect(&self, phone: &str) {
         self.server.state.lock().unwrap().phones.retain(|_, p| p.name != phone);
     }
@@ -227,6 +246,7 @@ impl Phones {
                 arrived: p.finished.len(),
                 sent: p.sent,
                 waiting: p.offered.len(),
+                texts: p.texts.len(),
                 now: from.or(to).map(|(name, m)| (name.clone(), m.percent(), m.speed())),
             }
         };
@@ -284,6 +304,8 @@ impl Server {
                 uploads: HashMap::new(),
                 finished: HashSet::new(),
                 offered: vec![],
+                texts: vec![],
+                heard: HashSet::new(),
                 count: 0,
                 sent: 0,
             };
@@ -320,8 +342,10 @@ impl Server {
         // The page is there, and asks which files it can get.
         if *kind == 0 {
             let s = self.state.lock().unwrap();
-            let offered = s.phones.get(id).map_or(&[][..], |p| &p.offered);
-            let list: Vec<_> = offered.iter().map(|o| serde_json::json!({"id": o.id, "name": o.name, "size": o.meter.total})).collect();
+            let Some(p) = s.phones.get(id) else { return Err(bad()) };
+            let files = p.offered.iter().map(|o| serde_json::json!({"id": o.id, "name": o.name, "size": o.meter.total}));
+            let texts = p.texts.iter().map(|(id, plain, data)| serde_json::json!({"id": id, "text": plain, "size": data.len()}));
+            let list: Vec<_> = files.chain(texts).collect();
             return Ok(serde_json::Value::from(list).to_string().into_bytes());
         }
         let (number, rest) = rest.split_first_chunk().ok_or_else(bad)?;
@@ -417,10 +441,30 @@ impl Server {
             5 => {
                 let before = phone.offered.len();
                 phone.offered.retain(|o| o.id != number);
+                phone.texts.retain(|t| t.0 != number);
                 if value == 1 && phone.offered.len() < before {
                     phone.sent += 1;
                 }
                 Ok(vec![])
+            }
+            // Text: the length of the plain part, then that part, then the same with its formatting.
+            6 => {
+                if phone.heard.contains(&number) {
+                    return Ok(vec![]);
+                }
+                let at = usize::try_from(value).ok().filter(|v| *v <= data.len()).ok_or_else(bad)?;
+                let part = |b: &[u8]| String::from_utf8(b.to_vec()).map_err(|_| bad());
+                let (plain, html) = (part(&data[..at])?, part(&data[at..])?);
+                let text = Text::new(plain, Some(html).filter(|h| !h.is_empty()));
+                text.check().map_err(|e| no(400, e.message))?;
+                self.config.add_text(&phone.name, text);
+                phone.heard.insert(number);
+                Ok(vec![])
+            }
+            // A text for the phone, all at once.
+            7 => {
+                let t = phone.texts.iter().find(|t| t.0 == number).ok_or_else(|| no(410, "This text is no longer there"))?;
+                Ok(t.2.to_vec())
             }
             _ => Err(bad()),
         }
@@ -665,6 +709,32 @@ mod tests {
     }
 
     #[test]
+    fn text_goes_both_ways_with_its_formatting() {
+        let (_dir, phones, port, _, code) = start();
+        let (mut b, _) = Browser::pair(port, &code.digits);
+        let (plain, html) = ("• año 😀\n  • two", "<ul><li><b>año</b></li></ul>");
+        let both = [plain.as_bytes(), html.as_bytes()].concat();
+        // The answer got lost, so it comes twice.
+        (0..2).for_each(|_| assert_eq!(b.say(6, 1, plain.len() as u64, &both), 200));
+        assert_eq!(b.say(6, 2, 5, b"hello"), 200);
+        let texts = phones.server.config.texts();
+        assert_eq!(texts.iter().map(|t| t.text.plain.as_str()).collect::<Vec<_>>(), ["hello", plain]);
+        assert_eq!((texts[0].text.html.as_deref(), texts[1].text.html.as_deref(), texts[1].from.as_str()), (None, Some(html), "iPhone"));
+        // Lengths that make no sense, a character cut in half, and nothing at all.
+        for (value, data) in [(9, &b"short"[..]), (u64::MAX, b"x"), (1, "ñ".as_bytes()), (0, b"")] {
+            assert_eq!(b.say(6, 3, value, data), 400);
+        }
+        assert_eq!(phones.list()[0].arrived, 0, "texts are not files");
+
+        assert!(phones.offer_text("iPad", Text::default()).is_err());
+        phones.offer_text("iPhone", texts[1].text.clone()).unwrap();
+        let list: serde_json::Value = serde_json::from_slice(&b.ask(0, 0, 0, b"").1).unwrap();
+        assert_eq!(list, serde_json::json!([{"id": 1, "text": plain.len(), "size": both.len()}]));
+        assert_eq!(b.ask(7, 1, 0, b"").1, both);
+        assert_eq!((b.say(5, 1, 1, b""), phones.list()[0].texts, b.say(7, 1, 0, b"")), (200, 0, 410));
+    }
+
+    #[test]
     fn codes_work_once_and_allow_three_tries() {
         let (_dir, phones, port, _, code) = start();
         assert_eq!(Browser::pair(port, &code.digits).1, 200);
@@ -691,7 +761,7 @@ mod tests {
         assert_eq!(b.say(2, 1, PIECE, b"abcde"), 400, "after the end");
         assert_eq!(b.say(2, 9, 0, b"abcde"), 400, "unknown file");
         assert_eq!(b.say(3, 1, 0, b""), 400, "not complete");
-        assert_eq!(b.say(7, 1, 0, b""), 400);
+        assert_eq!(b.say(9, 1, 0, b""), 400);
         assert!(inbox.join(".pcsend").exists());
         // Replayed and changed messages.
         let r = b.request(&[0]);

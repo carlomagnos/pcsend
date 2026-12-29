@@ -566,6 +566,14 @@ pub fn handle(conn: &mut Conn, config: &Config, peer: &Peer) -> Result<bool> {
         config.remove_peer(&peer.id);
         return Ok(false);
     }
+    if let Request::Text(text) = request {
+        let result = crate::text::receive(conn, config, peer, text);
+        if let Err(e) = &result {
+            let _ = conn.send(&Reply::Failed(e.clone()));
+        }
+        conn.linger();
+        return result.map(|_| true);
+    }
     let Request::Send(offer) = request else { return err(Kind::Rejected, "unexpected message") };
     let result = receive(conn, config, peer, offer);
     if let Err(e) = &result {

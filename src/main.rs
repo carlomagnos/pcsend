@@ -3,6 +3,7 @@ compile_error!("pcsend v1 only supports Windows");
 
 mod app;
 mod cli;
+mod clip;
 mod config;
 mod delta;
 mod door;
@@ -20,6 +21,7 @@ mod proto;
 mod send;
 mod service;
 mod staging;
+mod text;
 mod tls;
 mod transfer;
 mod view;

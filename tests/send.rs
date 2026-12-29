@@ -287,3 +287,24 @@ fn the_short_command_does_the_same() {
     assert_eq!(short(&["photo.jpg", "nobody", "--json"]).status.code(), Some(4));
     assert!(String::from_utf8_lossy(&short(&[]).stderr).contains("Usage: pcsend"));
 }
+
+#[test]
+fn text_arrives_ready_to_paste() {
+    use std::io::Write;
+    let (a, b) = two();
+    let list = "- uno\n  - dos  ñ 😀\n\n\tcode";
+    let v = a.run_in(&a.root(), &["text", list, "laptop"]).ok();
+    assert_eq!((v["device"].as_str(), v["bytes"].as_u64()), (Some("laptop"), Some(list.len() as u64)), "{v}");
+    // From another command, in the other direction.
+    let mut c = b.command(&b.root(), &["text", "-", "desktop", "--json"]).stdin(std::process::Stdio::piped()).spawn().unwrap();
+    c.stdin.take().unwrap().write_all(b"\xef\xbb\xbfone\r\ntwo\r\n").unwrap();
+    assert!(c.wait().unwrap().success());
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let got = |pc: &Pc| pc.texts.lock().unwrap().iter().map(|t| (t["text"].clone(), t["from"].clone())).collect::<Vec<_>>();
+    assert_eq!(got(&b), [(Value::from(list), Value::from("desktop"))]);
+    assert_eq!(got(&a), [(Value::from("one\ntwo\n"), Value::from("laptop"))]);
+    // It is not a file, and it needs a PC and something to say.
+    assert!(!b.inbox().exists());
+    a.run_in(&a.root(), &["text", "", "laptop"]).code(2);
+    a.run_in(&a.root(), &["text", "hi", "tv"]).code(4);
+}

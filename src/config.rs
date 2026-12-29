@@ -1,6 +1,7 @@
 //! Settings, and this PC's key and paired PCs, which are only in memory.
 
 use crate::error::{Context, Error, Kind, Result, err};
+use crate::text::{Got, Text};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU16, Ordering};
@@ -37,6 +38,8 @@ pub struct Identity {
 struct Live {
     identity: OnceLock<Identity>,
     peers: Mutex<Vec<Peer>>,
+    /// Texts that arrived, the newest first, and how many there were.
+    texts: Mutex<(u64, Vec<Arc<Got>>)>,
     /// Where this PC receives, once it does. Another program can have the usual port.
     port: AtomicU16,
 }
@@ -156,6 +159,23 @@ impl Config {
         }
         peers.push(peer.clone());
         peer
+    }
+
+    pub fn texts(&self) -> Vec<Arc<Got>> {
+        self.live.texts.lock().unwrap().1.clone()
+    }
+
+    pub fn add_text(&self, from: &str, text: Text) {
+        let mut t = self.live.texts.lock().unwrap();
+        t.0 += 1;
+        let got = Got { id: t.0, from: from.into(), when: std::time::SystemTime::now(), text };
+        t.1.insert(0, got.into());
+        // They are in memory, so only the newest ones stay.
+        t.1.truncate(30);
+    }
+
+    pub fn remove_text(&self, id: u64) {
+        self.live.texts.lock().unwrap().1.retain(|t| t.id != id);
     }
 
     pub fn remove_peer(&self, id: &str) {
