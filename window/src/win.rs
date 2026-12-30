@@ -22,9 +22,9 @@ use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::Com::*;
-use windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
+use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
+use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock};
 use windows::Win32::System::Ole::*;
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
 use windows::Win32::System::SystemServices::MODIFIERKEYS_FLAGS;
@@ -144,7 +144,7 @@ impl Ui {
             }
             (Some(_), None) => {
                 self.page.typed.clear();
-                (self.page.help, self.page.by_address, self.page.focus, self.page.scroll) = (false, false, None, 0.0);
+                (self.page.copied, self.page.by_address, self.page.focus, self.page.scroll) = (None, false, None, 0.0);
             }
             (Some(a), Some(b)) if a.tries != b.tries => self.page.typed.clear(),
             _ => {}
@@ -277,12 +277,16 @@ fn act(hwnd: HWND, act: Act) {
         Act::Receive(on) => c.receive(*on),
         Act::Allow => c.allow(),
         Act::ForgetLogin => c.change(service::forget_login),
-        Act::Settings | Act::Help | Act::Code | Act::ByAddress | Act::Address => {}
+        Act::Copy(link) => {
+            if copy(hwnd, &format!("http://{link}")) {
+                with(|u| u.page.copied = Some(link.clone()));
+            }
+        }
+        Act::Settings | Act::Code | Act::ByAddress | Act::Address => {}
     }
     with(|u| {
         match act {
             Act::Settings => (u.page.settings, u.page.scroll) = (true, 0.0),
-            Act::Help => u.page.help = !u.page.help,
             Act::ByAddress => (u.page.by_address, u.page.focus) = (true, Some(Act::Address)),
             Act::Code | Act::Address => u.page.focus = Some(act),
             _ => {}
@@ -508,6 +512,36 @@ fn copied(hwnd: HWND) -> (Vec<PathBuf>, String) {
         let _ = CloseClipboard();
     }
     (files, text)
+}
+
+/// Copies text, so it can be pasted anywhere.
+fn copy(hwnd: HWND, text: &str) -> bool {
+    let text: Vec<u16> = text.encode_utf16().chain([0]).collect();
+    // SAFETY: the memory has room for all of the text. It belongs to Windows after `SetClipboardData`, and is freed if that fails.
+    unsafe {
+        let Ok(memory) = GlobalAlloc(GMEM_MOVEABLE, size_of_val(&text[..])) else { return false };
+        let to = GlobalLock(memory) as *mut u16;
+        if !to.is_null() {
+            to.copy_from_nonoverlapping(text.as_ptr(), text.len());
+            let _ = GlobalUnlock(memory);
+        }
+        let mut done = false;
+        // Another program can be using it for a moment.
+        let open = || {
+            (0..10).any(|i| {
+                std::thread::sleep(std::time::Duration::from_millis(if i == 0 { 0 } else { 15 }));
+                OpenClipboard(Some(hwnd)).is_ok()
+            })
+        };
+        if !to.is_null() && open() {
+            done = EmptyClipboard().is_ok() && SetClipboardData(CF_UNICODETEXT.0.into(), Some(HANDLE(memory.0))).is_ok();
+            let _ = CloseClipboard();
+        }
+        if !done {
+            let _ = GlobalFree(Some(memory));
+        }
+        done
+    }
 }
 
 /// The shortcut was pressed, in any program.

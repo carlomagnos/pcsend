@@ -41,8 +41,8 @@ pub enum Act {
     Pair,
     Settings,
     Back,
-    /// Shows how to pair without the QR code.
-    Help,
+    /// Copies the link of the web page.
+    Copy(String),
     Code,
     /// Shows the field for an address.
     ByAddress,
@@ -148,7 +148,8 @@ pub struct Page {
     pub settings: bool,
     pub typed: String,
     pub address: String,
-    pub help: bool,
+    /// The link that was copied last.
+    pub copied: Option<String>,
     pub by_address: bool,
     pub hover: Option<Act>,
     pub pressed: Option<Act>,
@@ -380,17 +381,22 @@ impl Maker<'_> {
             let y = self.paragraph(side, y + 2.0, room, "Scan it to open pcsend in a browser.", Style::Text, Color::Second);
             let at = rect(side, y + 12.0, scan, scan);
             self.out.shapes.push(Shape::Qr { at, rows: p.qr.clone() });
-            left = self.link(side, at.bottom() + 6.0, "QR code doesn’t work? Try this", Act::Help);
-            if let Some(link) = p.link.as_ref().filter(|_| self.page.help) {
-                let how = format!("Open {link} in a browser and type the code {digits}.");
-                left = self.paragraph(side, left + 2.0, room, &how, Style::Text, Color::Ink);
+            left = at.bottom();
+            if let (Some(link), Some(code)) = (&p.link, &p.code) {
+                // The same as in the QR code, so the page enters the code by itself.
+                let link = format!("{link}/#{code}");
+                let copied = self.page.copied.as_ref() == Some(&link);
+                let what = if copied { "Link copied" } else { "Or open this link" };
+                left = self.paragraph(side, left + 10.0, room, what, Style::Text, Color::Second);
+                left = self.link(side, left - 2.0, &link.clone(), Act::Copy(link));
             }
             if !wide {
                 self.out.shapes.push(Shape::Fill { at: rect(side, left + 16.0, room, 1.0), radius: 0.0, color: Color::Line });
                 left += 32.0;
             }
         }
-        let (x, room, y) = if wide { (side + scan + 40.0, w - 2.0 * side - scan - 40.0, top) } else { (side, w - 2.0 * side, left) };
+        let (x, room, y) =
+            if wide && !p.qr.is_empty() { (side + scan + 40.0, w - 2.0 * side - scan - 40.0, top) } else { (side, w - 2.0 * side, left) };
         let y = self.paragraph(x, y, room, "App", Style::Strong, Color::Ink);
         let mut y = self.paragraph(x, y + 2.0, room, "Open pcsend on the other device and type this there:", Style::Text, Color::Second);
         self.out.text(rect(x, y, room, 62.0), digits, Style::Code, Color::Ink);
@@ -644,7 +650,7 @@ pub mod tests {
         for view in many() {
             for settings in [false, true] {
                 for (w, h) in [(340.0, 400.0), (420.0, 700.0), (680.0, 500.0), (1000.0, 600.0), (2000.0, 1200.0)] {
-                    let page = Page { settings, help: true, by_address: true, ..Page::default() };
+                    let page = Page { settings, by_address: true, ..Page::default() };
                     let l = page.layout(&view, w, h, &measure);
                     for (r, a) in &l.hits {
                         assert!(r.x >= 0.0 && r.x + r.w <= w + 0.5 && r.w >= 24.0 && r.h >= 24.0, "{a:?} at {w}: {r:?}");
@@ -680,6 +686,12 @@ pub mod tests {
         assert_eq!(p.focus, Some(seen[0].clone()));
         p.step(&l, true);
         assert_eq!(p.focus.as_ref(), seen.last());
+    }
+
+    #[test]
+    fn the_link_has_the_code_in_it() {
+        let l = Page::default().layout(&pairing(), 680.0, 460.0, &measure);
+        assert!(l.hits.iter().any(|(_, a)| *a == Act::Copy("192.168.1.20:47812/#482913".into())));
     }
 
     #[test]

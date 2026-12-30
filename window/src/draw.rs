@@ -421,7 +421,7 @@ mod tests {
         dragging.filled = filled.filled.clone();
         let one = home(vec![device("a", "laptop", "Connected, local network")]);
         let typing = Page {
-            help: true,
+            copied: Some("192.168.1.20:47812/#482913".into()),
             by_address: true,
             typed: "48".into(),
             focus: Some(Act::Code),

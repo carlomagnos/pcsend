@@ -260,7 +260,11 @@ fn interrupted_folder_of_small_files_continues() {
     }
     b.kill();
     assert_eq!(child.wait().unwrap().code(), Some(8));
-    assert!(names(&b).is_empty(), "an unfinished folder is visible");
+    // On a busy PC everything can arrive just before the kill. A folder that is visible is always complete.
+    if !names(&b).is_empty() {
+        eprintln!("it had already finished");
+        assert_eq!(files(&b.inbox().join("many")), files(&a.at("many")), "an unfinished folder is visible");
+    }
     b.open();
     pair(&a, &b);
     a.send(&["many", "laptop"]).ok();
