@@ -61,7 +61,6 @@ pub struct Setup {
     pub menu: bool,
     /// An older version still starts at login.
     pub old_login: bool,
-    pub shortcut: bool,
     pub warnings: Vec<String>,
     pub busy: bool,
 }
@@ -140,14 +139,14 @@ fn capital(text: &str) -> String {
 }
 
 impl Core {
-    pub fn start(config: Config, shortcut: bool, tell: impl Fn(Event) + Send + Sync + 'static) -> Result<Arc<Core>> {
+    pub fn start(config: Config, tell: impl Fn(Event) + Send + Sync + 'static) -> Result<Arc<Core>> {
         let receiver = service::Receiver::start(&config);
         let deaf = receiver.as_ref().err().map(|e| (format!("Other PCs cannot send here: {e}"), true, Instant::now()));
         let inbox = config.inbox()?;
         let settings = config.settings()?;
         let (receive, tray) = (!settings.send_only, settings.tray);
         config.set_send_only(!receive);
-        let state = State { notice: deaf, setup: Setup { shortcut, inbox, receive, tray, ..Setup::default() }, ..State::default() };
+        let state = State { notice: deaf, setup: Setup { inbox, receive, tray, ..Setup::default() }, ..State::default() };
         let core = Arc::new(Core {
             config,
             state: Mutex::new(state),

@@ -49,7 +49,7 @@ A notification tells you when something arrived, and can show it in its folder.
 
 To only send from a PC, turn off **Receive files** in settings.
 
-You can also copy files in Explorer and press `Ctrl+Alt+S` in any app, then choose a device.
+You can also copy files in Explorer and press `Ctrl+V` in pcsend, then choose a device.
 
 ## The terminal app
 

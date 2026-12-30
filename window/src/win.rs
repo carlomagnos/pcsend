@@ -42,8 +42,7 @@ const EVENT: u32 = WM_APP + 1;
 const TRAY: u32 = WM_APP + 2;
 const OPEN: usize = 1;
 const QUIT: usize = 2;
-const HOTKEY: i32 = 1;
-const SIZE: (f32, f32) = (680.0, 510.0);
+const SIZE: (f32, f32) = (680.0, 460.0);
 const SMALLEST: (f32, f32) = (340.0, 400.0);
 
 struct Ui {
@@ -549,20 +548,6 @@ fn copy(hwnd: HWND, text: &str) -> bool {
     }
 }
 
-/// The shortcut was pressed, in any program.
-fn shortcut(hwnd: HWND) {
-    let Some(c) = core() else { return };
-    let (files, _) = copied(hwnd);
-    if files.is_empty() {
-        c.say("Copy files in Explorer first, then press Ctrl+Alt+S", false);
-    } else {
-        c.take_pending();
-        c.hold(files);
-    }
-    show(hwnd);
-    with(Ui::refresh);
-}
-
 #[implement(IDropTarget)]
 struct Drop {
     /// The window. Windows wants something here that every thread could use.
@@ -768,7 +753,6 @@ extern "system" fn handle(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
                 _ => {}
             },
             WM_COMMAND => command(hwnd, wp.0 & 0xffff),
-            WM_HOTKEY => shortcut(hwnd),
             WM_CLOSE if in_tray() => hide(hwnd),
             WM_CLOSE => quit(hwnd),
             // Windows uses the last four bits itself.
@@ -848,13 +832,11 @@ pub fn run(config: pcsend::config::Config, quietly: bool) -> std::result::Result
         dark_title(hwnd);
 
         let quiet = net::no_discovery();
-        // Another program can have it.
-        let keys = !quiet && RegisterHotKey(Some(hwnd), HOTKEY, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'S' as u32).is_ok();
         if !quiet {
             name_notifications(&config.home);
         }
         let window = hwnd.0 as isize;
-        let core = Core::start(config, keys, move |e| tell(window, e))?;
+        let core = Core::start(config, move |e| tell(window, e))?;
         let view = core.view();
         let ui = Ui {
             hwnd,

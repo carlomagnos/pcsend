@@ -502,11 +502,6 @@ impl Maker<'_> {
         let (next, middle) = row(self, y, false, "Right-click menu in Explorer", "Adds Send with pcsend to files and folders.", 44.0);
         self.switch(end, middle, s.menu, s.busy, Act::Menu(!s.menu));
         y = next;
-        let about = match s.shortcut {
-            true => "Copy files in Explorer, press Ctrl+Alt+S in any app, then choose a device.",
-            false => "Another program already uses Ctrl+Alt+S, so it doesn’t work now.",
-        };
-        y = row(self, y, false, "Shortcut", about, 0.0).0;
         if s.old_login {
             let remove = self.button_width("Remove");
             let (next, middle) = row(self, y, false, "An older pcsend starts at login", "This version doesn’t need that.", remove);
@@ -623,14 +618,7 @@ pub mod tests {
     }
 
     pub fn home(devices: Vec<Device>) -> View {
-        let setup = Setup {
-            inbox: r"C:\Users\you\Downloads".into(),
-            firewall: Some(true),
-            receive: true,
-            menu: true,
-            shortcut: true,
-            ..Setup::default()
-        };
+        let setup = Setup { inbox: r"C:\Users\you\Downloads".into(), firewall: Some(true), receive: true, menu: true, ..Setup::default() };
         View { devices, setup, ..View::default() }
     }
 
