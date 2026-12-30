@@ -59,6 +59,8 @@ It opens when pcsend is run without a command in a terminal, or when `send` gets
 - `page.rs` decides where everything goes and what is under the pointer. It does not use Windows, so tests cover it at many sizes.
 - `draw.rs` draws that. A test draws every page to a picture. Set `PCSEND_PICTURES` to a folder to look at them.
 - `win.rs` handles the messages, tray icon, dialogs, dropped files and notifications. Its state is never borrowed while a dialog is open, because Windows can call the window again at that time.
+- `Settings.tray` decides if closing and minimizing hide the window or not. Only then is there a tray icon. No code is shown while the window is hidden.
+- `login.rs` writes the entry that starts it with Windows, with `startup` as argument. It then opens hidden or minimized, and shows no code until someone opens it.
 - A notification can show a file in its folder. Nothing that arrives is ever opened.
 - It follows light, dark and high contrast mode, the text size, and the setting that turns animations off. Everything works with the keyboard. Screen readers cannot read it yet.
 

@@ -6,7 +6,7 @@ use pcsend::config::{Config, Peer, Settings};
 use pcsend::door::Door;
 use pcsend::error::{Error, Kind, Result};
 use pcsend::look::{self, Meter};
-use pcsend::{menu, net, old, pair, phone, send, service};
+use pcsend::{login, menu, net, old, pair, phone, send, service};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -54,6 +54,10 @@ pub struct Setup {
     /// Not known at first, because asking Windows takes a while.
     pub firewall: Option<bool>,
     pub receive: bool,
+    /// Closing or minimizing the window keeps pcsend open next to the clock.
+    pub tray: bool,
+    /// Windows starts pcsend.
+    pub login: bool,
     pub menu: bool,
     /// An older version still starts at login.
     pub old_login: bool,
@@ -140,9 +144,10 @@ impl Core {
         let receiver = service::Receiver::start(&config);
         let deaf = receiver.as_ref().err().map(|e| (format!("Other PCs cannot send here: {e}"), true, Instant::now()));
         let inbox = config.inbox()?;
-        let receive = !config.settings()?.send_only;
+        let settings = config.settings()?;
+        let (receive, tray) = (!settings.send_only, settings.tray);
         config.set_send_only(!receive);
-        let state = State { notice: deaf, setup: Setup { shortcut, inbox, receive, ..Setup::default() }, ..State::default() };
+        let state = State { notice: deaf, setup: Setup { shortcut, inbox, receive, tray, ..Setup::default() }, ..State::default() };
         let core = Arc::new(Core {
             config,
             state: Mutex::new(state),
@@ -576,9 +581,10 @@ impl Core {
     fn look_at_setup(&self) {
         let firewall = service::allowed();
         let warnings = service::public_network().into_iter().collect();
-        let (menu, old_login) = (menu::is_on(), !net::no_discovery() && service::starts_at_login());
+        let (menu, login, old_login) = (menu::is_on(), login::is_on(), !net::no_discovery() && service::starts_at_login());
         let mut s = self.state();
-        (s.setup.firewall, s.setup.warnings, s.setup.menu, s.setup.old_login) = (Some(firewall), warnings, menu, old_login);
+        (s.setup.firewall, s.setup.warnings) = (Some(firewall), warnings);
+        (s.setup.menu, s.setup.login, s.setup.old_login) = (menu, login, old_login);
         s.setup.busy = false;
     }
 
@@ -589,10 +595,28 @@ impl Core {
         }
     }
 
+    /// Changes the saved settings. False if that did not work.
+    fn save(&self, change: impl FnOnce(&mut Settings)) -> bool {
+        let saved = self.config.settings().and_then(|mut s| {
+            change(&mut s);
+            self.config.save_settings(&s)
+        });
+        saved.map_err(|e| self.say(capital(&e.message), true)).is_ok()
+    }
+
+    pub fn tray(&self) -> bool {
+        self.state().setup.tray
+    }
+
+    pub fn set_tray(&self, on: bool) {
+        if self.save(|s| s.tray = on) {
+            self.state().setup.tray = on;
+        }
+    }
+
     pub fn receive(self: &Arc<Self>, on: bool) {
-        let saved = self.config.settings().and_then(|s| self.config.save_settings(&Settings { send_only: !on, ..s }));
-        if let Err(e) = saved {
-            return self.say(capital(&e.message), true);
+        if !self.save(|s| s.send_only = !on) {
+            return;
         }
         self.config.set_send_only(!on);
         self.state().setup.receive = on;

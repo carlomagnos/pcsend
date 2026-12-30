@@ -8,19 +8,25 @@ mod win;
 
 use pcsend::config::Config;
 use pcsend::door::{self, Call};
+use pcsend::login::QUIETLY;
 use windows::Win32::UI::WindowsAndMessaging::{ASFW_ANY, AllowSetForegroundWindow, MB_ICONERROR, MB_OK, MessageBoxW};
 use windows_core::{HSTRING, w};
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let config = Config::open()?;
+    // Windows started it, not the person.
+    let quietly = std::env::args().nth(1).as_deref() == Some(QUIETLY);
     if let Some(open) = door::knock(&config)? {
+        if quietly {
+            return Ok(());
+        }
         // The person just started this one, so the open one may come to the front.
         // SAFETY: takes no pointers.
         let _ = unsafe { AllowSetForegroundWindow(ASFW_ANY) };
         door::ask(open, &Call::Open(vec![]), |_| {})?;
         return Ok(());
     }
-    win::run(config)
+    win::run(config, quietly)
 }
 
 fn main() {

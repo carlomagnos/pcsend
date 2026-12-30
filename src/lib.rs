@@ -9,6 +9,7 @@ pub mod delta;
 pub mod door;
 pub mod error;
 pub mod files;
+pub mod login;
 pub mod look;
 pub mod menu;
 pub mod net;

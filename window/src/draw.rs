@@ -432,26 +432,28 @@ mod tests {
         let settings = Page { settings: true, ..Page::default() };
         let mut only = one.clone();
         only.setup.receive = false;
+        (only.setup.tray, only.setup.login) = (true, true);
         let contrast = Theme::Contrast([0, 0x00ffff, 0xffff00]);
         type One<'a> = (&'a str, &'a View, &'a Page, Theme, (u32, u32), f32);
         let start = pairing();
         let mut blocked = pairing();
         (blocked.setup.firewall, blocked.pending) = (Some(false), Some("notes.md".into()));
         let plain = Page::default();
-        let all: [One; 15] = [
-            ("two", &two, &filled, Theme::Light, (680, 460), 1.0),
+        let all: [One; 16] = [
+            ("two", &two, &filled, Theme::Light, (680, 510), 1.0),
             ("large", &two, &filled, Theme::Light, (680, 460), 3.0),
             ("two-dark", &two, &filled, Theme::Dark, (680, 500), 1.5),
             ("four", &four, &filled, Theme::Light, (680, 500), 1.0),
             ("four-narrow", &four, &filled, Theme::Light, (340, 700), 1.0),
             ("drag", &two, &dragging, Theme::Light, (680, 500), 1.0),
             ("one-keyboard", &one, &keys, Theme::Light, (680, 500), 1.0),
-            ("pair", &start, &plain, Theme::Light, (680, 460), 1.0),
+            ("pair", &start, &plain, Theme::Light, (680, 510), 1.0),
             ("pair-help-dark", &start, &typing, Theme::Dark, (680, 560), 1.0),
             ("pair-narrow", &start, &typing, Theme::Light, (340, 800), 1.0),
-            ("settings", &one, &settings, Theme::Light, (680, 500), 1.0),
-            ("only-sending", &only, &plain, Theme::Light, (680, 460), 1.0),
-            ("settings-off", &only, &settings, Theme::Dark, (680, 460), 1.0),
+            ("settings", &one, &settings, Theme::Light, (680, 510), 1.0),
+            ("settings-narrow", &start, &settings, Theme::Light, (340, 640), 1.0),
+            ("only-sending", &only, &plain, Theme::Light, (680, 510), 1.0),
+            ("settings-off", &only, &settings, Theme::Dark, (680, 510), 1.0),
             ("blocked", &blocked, &plain, Theme::Light, (680, 540), 1.0),
             ("contrast", &two, &filled, contrast, (680, 500), 1.0),
         ];

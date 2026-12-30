@@ -5,7 +5,7 @@
 use crate::core::{Core, Event, View};
 use crate::draw::{Kit, Theme, plain};
 use crate::page::{Act, Layout, Page};
-use pcsend::{menu, net, service};
+use pcsend::{login, menu, net, service};
 use std::cell::RefCell;
 use std::os::windows::ffi::OsStringExt;
 use std::os::windows::process::CommandExt;
@@ -43,7 +43,7 @@ const TRAY: u32 = WM_APP + 2;
 const OPEN: usize = 1;
 const QUIT: usize = 2;
 const HOTKEY: i32 = 1;
-const SIZE: (f32, f32) = (680.0, 460.0);
+const SIZE: (f32, f32) = (680.0, 510.0);
 const SMALLEST: (f32, f32) = (340.0, 400.0);
 
 struct Ui {
@@ -66,7 +66,6 @@ thread_local! {
 static EVENTS: Mutex<Vec<Event>> = Mutex::new(vec![]);
 /// Notifications stop working when they are dropped.
 static TOASTS: Mutex<Vec<ToastNotification>> = Mutex::new(vec![]);
-static TOLD: AtomicBool = AtomicBool::new(false);
 
 /// Does nothing while the state is in use.
 fn with<T>(f: impl FnOnce(&mut Ui) -> T) -> Option<T> {
@@ -218,7 +217,7 @@ impl Ui {
                 self.page.step(&self.layout, shift);
                 self.reveal();
             }
-            VK_RIGHT | VK_DOWN | VK_LEFT | VK_UP if self.view.pairing.is_none() => {
+            VK_RIGHT | VK_DOWN | VK_LEFT | VK_UP if self.page.settings || self.view.pairing.is_none() => {
                 self.page.step(&self.layout, matches!(key, VK_LEFT | VK_UP));
                 self.reveal();
             }
@@ -274,6 +273,11 @@ fn act(hwnd: HWND, act: Act) {
         Act::Forget => drop(c.take_pending()),
         Act::ChangeFolder => choose(hwnd, true).into_iter().take(1).for_each(|f| c.save_to(f)),
         Act::Menu(on) => c.change(if *on { menu::add } else { menu::remove }),
+        Act::Login(on) => c.change(if *on { login::add } else { login::remove }),
+        Act::Tray(on) => {
+            c.set_tray(*on);
+            tray(hwnd, if c.tray() { NIM_ADD } else { NIM_DELETE });
+        }
         Act::Receive(on) => c.receive(*on),
         Act::Allow => c.allow(),
         Act::ForgetLogin => c.change(service::forget_login),
@@ -338,7 +342,11 @@ fn show(hwnd: HWND) {
     }
 }
 
-/// Closing the window keeps the devices connected.
+fn in_tray() -> bool {
+    core().is_some_and(|c| c.tray())
+}
+
+/// Leaves only the icon next to the clock. The devices stay connected.
 fn hide(hwnd: HWND) {
     if let Some(c) = core() {
         c.visible.store(false, Ordering::SeqCst);
@@ -346,9 +354,6 @@ fn hide(hwnd: HWND) {
     }
     // SAFETY: takes only a window handle.
     let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
-    if !TOLD.swap(true, Ordering::SeqCst) {
-        toast(hwnd, "pcsend is still open", "Quit it from its icon next to the clock.", None);
-    }
 }
 
 fn quit(hwnd: HWND) {
@@ -653,6 +658,11 @@ extern "system" fn handle(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
             }
             WM_ERASEBKGND => return LRESULT(1),
             WM_SIZE => {
+                // It was started minimized, and someone opened it now.
+                let seen = wp.0 as u32 != SIZE_MINIMIZED && IsWindowVisible(hwnd).as_bool();
+                if let Some(c) = core().filter(|_| seen) {
+                    c.visible.store(true, Ordering::SeqCst);
+                }
                 with(|u| {
                     let (width, height) = u.size();
                     if u.target.as_ref().is_some_and(|t| t.Resize(&D2D_SIZE_U { width, height }).is_err()) {
@@ -759,7 +769,10 @@ extern "system" fn handle(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
             },
             WM_COMMAND => command(hwnd, wp.0 & 0xffff),
             WM_HOTKEY => shortcut(hwnd),
-            WM_CLOSE => hide(hwnd),
+            WM_CLOSE if in_tray() => hide(hwnd),
+            WM_CLOSE => quit(hwnd),
+            // Windows uses the last four bits itself.
+            WM_SYSCOMMAND if wp.0 & 0xfff0 == SC_MINIMIZE as usize && in_tray() => hide(hwnd),
             // Windows is shutting down, and does not wait long.
             WM_ENDSESSION if wp.0 != 0 => {
                 if let Some(c) = core() {
@@ -772,7 +785,11 @@ extern "system" fn handle(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
                 PostQuitMessage(0);
             }
             // Explorer started again, and forgot every icon.
-            m if m == taskbar_created() => tray(hwnd, NIM_ADD),
+            m if m == taskbar_created() => {
+                if in_tray() {
+                    tray(hwnd, NIM_ADD);
+                }
+            }
             _ => return DefWindowProcW(hwnd, m, wp, lp),
         }
     }
@@ -791,7 +808,7 @@ fn dark_title(hwnd: HWND) {
     let _ = unsafe { DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, (&raw const dark).cast(), size_of::<BOOL>() as u32) };
 }
 
-pub fn run(config: pcsend::config::Config) -> std::result::Result<(), Box<dyn std::error::Error>> {
+pub fn run(config: pcsend::config::Config, quietly: bool) -> std::result::Result<(), Box<dyn std::error::Error>> {
     // SAFETY: the usual calls to open a window, all on this thread. Texts and structures outlive the calls that use them.
     unsafe {
         OleInitialize(None)?;
@@ -853,12 +870,20 @@ pub fn run(config: pcsend::config::Config) -> std::result::Result<(), Box<dyn st
             drawn: Instant::now(),
         };
         UI.with(|u| *u.borrow_mut() = Some(ui));
-        core.pair();
+        if !quietly {
+            core.pair();
+        }
         with(Ui::refresh);
         let target: IDropTarget = Drop { hwnd: window, files: AtomicBool::new(false) }.into();
         RegisterDragDrop(hwnd, &target)?;
-        tray(hwnd, NIM_ADD);
-        show(hwnd);
+        if core.tray() {
+            tray(hwnd, NIM_ADD);
+        }
+        match quietly {
+            false => show(hwnd),
+            true if core.tray() => {}
+            true => drop(ShowWindow(hwnd, SW_SHOWMINNOACTIVE)),
+        }
 
         let mut m = MSG::default();
         while GetMessageW(&mut m, None, 0, 0).0 > 0 {

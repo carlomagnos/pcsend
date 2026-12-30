@@ -4,7 +4,7 @@
 //! the open app. All of it is in the current user's part of the registry, so it needs no admin rights.
 
 use crate::error::{Context, Error, Kind, Result, err};
-use std::ptr::{null, null_mut};
+use std::ptr::null_mut;
 use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
 use windows_sys::Win32::System::Registry::*;
 
@@ -39,22 +39,45 @@ pub fn set(key: &str, name: &str, value: &str) -> Result<()> {
 }
 
 fn failed(code: u32) -> Error {
-    Error::new(Kind::Setup, format!("cannot change the right-click menu: {}", std::io::Error::from_raw_os_error(code as i32)))
+    Error::new(Kind::Setup, format!("Windows did not save that: {}", std::io::Error::from_raw_os_error(code as i32)))
 }
 
-fn get(key: &str) -> Option<String> {
-    let key = wide(key);
+/// Removes one value. It is fine if there is none.
+pub fn unset(key: &str, name: &str) -> Result<()> {
+    let (key, name) = (wide(key), wide(name));
+    // SAFETY: both strings end with a zero and outlive the call.
+    match unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, key.as_ptr(), name.as_ptr()) } {
+        ERROR_SUCCESS | ERROR_FILE_NOT_FOUND => Ok(()),
+        code => Err(failed(code)),
+    }
+}
+
+/// The first byte of a value that is not a text.
+pub fn first_byte(key: &str, name: &str) -> Option<u8> {
+    let (key, name) = (wide(key), wide(name));
+    let mut data = [0u8; 64];
+    let mut size = data.len() as u32;
+    // SAFETY: the buffer has the size that is given.
+    let code = unsafe {
+        RegGetValueW(HKEY_CURRENT_USER, key.as_ptr(), name.as_ptr(), RRF_RT_REG_BINARY, null_mut(), data.as_mut_ptr().cast(), &mut size)
+    };
+    (code == ERROR_SUCCESS && size > 0).then_some(data[0])
+}
+
+pub fn get(key: &str, name: &str) -> Option<String> {
+    let (key, name) = (wide(key), wide(name));
     let mut text = vec![0u16; 2048];
     let mut size = text.len() as u32 * 2;
     // SAFETY: the buffer has the size that is given, and Windows ends the text with a zero.
-    let code =
-        unsafe { RegGetValueW(HKEY_CURRENT_USER, key.as_ptr(), null(), RRF_RT_REG_SZ, null_mut(), text.as_mut_ptr().cast(), &mut size) };
+    let code = unsafe {
+        RegGetValueW(HKEY_CURRENT_USER, key.as_ptr(), name.as_ptr(), RRF_RT_REG_SZ, null_mut(), text.as_mut_ptr().cast(), &mut size)
+    };
     (code == ERROR_SUCCESS).then(|| String::from_utf16_lossy(&text[..(size as usize / 2).saturating_sub(1)]))
 }
 
 /// True if both entries start the pcsend in this folder. After moving it, they have to be added again.
 pub fn is_on() -> bool {
-    command().is_ok_and(|c| keys().iter().all(|k| get(&format!(r"{k}\command")).as_ref() == Some(&c)))
+    command().is_ok_and(|c| keys().iter().all(|k| get(&format!(r"{k}\command"), "").as_ref() == Some(&c)))
 }
 
 pub fn add() -> Result<()> {

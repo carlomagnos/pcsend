@@ -49,6 +49,8 @@ pub enum Act {
     Address,
     Forget,
     ChangeFolder,
+    Tray(bool),
+    Login(bool),
     Menu(bool),
     Receive(bool),
     /// Asks Windows again to let other devices in.
@@ -247,20 +249,25 @@ impl Maker<'_> {
         at.bottom()
     }
 
+    /// In the same place on every page that has it.
+    fn gear(&self) -> Rect {
+        rect(self.w - self.side - 30.0, 18.0, 36.0, 36.0)
+    }
+
     fn head(&mut self, title: &str, back: bool) -> f32 {
         let mut x = self.side;
         if back {
             self.icon(rect(x - 10.0, 18.0, 36.0, 36.0), Glyph::Back, 16.0, Act::Back);
             x += 32.0;
         }
-        self.out.text(rect(x, 18.0, self.w - x - self.side, 36.0), title, Style::Title, Color::Ink);
+        self.out.text(rect(x, 18.0, self.gear().x - x, 36.0), title, Style::Title, Color::Ink);
         72.0
     }
 
     // ---- Paired devices
     fn home(&mut self, view: &View) {
         let (side, w) = (self.side, self.w);
-        let gear = rect(w - side - 30.0, 18.0, 36.0, 36.0);
+        let gear = self.gear();
         let pair = self.button_width("Pair") + 18.0;
         let pair = rect(gear.x - pair - 8.0, 18.0, pair, 36.0);
         let title = if pair.x - side < self.width("Paired devices", Style::Title) { "Devices" } else { "Paired devices" };
@@ -413,6 +420,7 @@ impl Maker<'_> {
             false => self.link(x, y + 4.0, "Can’t find the other app?", Act::ByAddress),
             true => self.address(x, y + 10.0, room),
         };
+        self.icon(self.gear(), Glyph::Gear, 20.0, Act::Settings);
         self.out.height = y.max(left) + 18.0;
     }
 
@@ -476,6 +484,20 @@ impl Maker<'_> {
         };
         let (next, middle) = row(self, y, false, "Receive files", about, 44.0);
         self.switch(end, middle, s.receive, false, Act::Receive(!s.receive));
+        y = next;
+        let about = match s.tray {
+            true => "Closing or minimizing the window keeps pcsend open next to the clock.",
+            false => "Closing the window quits pcsend and disconnects your devices.",
+        };
+        let (next, middle) = row(self, y, false, "Minimize to tray", about, 44.0);
+        self.switch(end, middle, s.tray, false, Act::Tray(!s.tray));
+        y = next;
+        let about = match s.tray {
+            true => "Opens pcsend next to the clock when you sign in.",
+            false => "Opens pcsend minimized when you sign in.",
+        };
+        let (next, middle) = row(self, y, false, "Start with Windows", about, 44.0);
+        self.switch(end, middle, s.login, s.busy, Act::Login(!s.login));
         y = next;
         let (next, middle) = row(self, y, false, "Right-click menu in Explorer", "Adds Send with pcsend to files and folders.", 44.0);
         self.switch(end, middle, s.menu, s.busy, Act::Menu(!s.menu));
@@ -692,6 +714,21 @@ pub mod tests {
     fn the_link_has_the_code_in_it() {
         let l = Page::default().layout(&pairing(), 680.0, 460.0, &measure);
         assert!(l.hits.iter().any(|(_, a)| *a == Act::Copy("192.168.1.20:47812/#482913".into())));
+    }
+
+    #[test]
+    fn settings_open_from_the_pairing_page_too() {
+        let mut p = Page::default();
+        for w in [340.0, 680.0] {
+            let l = p.layout(&pairing(), w, 500.0, &measure);
+            assert_eq!(l.at(w - 30.0, 36.0), Some(&Act::Settings));
+        }
+        p.settings = true;
+        let l = p.layout(&pairing(), 680.0, 500.0, &measure);
+        // Both are off until someone turns them on.
+        for act in [Act::Back, Act::Tray(true), Act::Login(true)] {
+            assert!(l.hits.iter().any(|(_, a)| *a == act), "{act:?}");
+        }
     }
 
     #[test]

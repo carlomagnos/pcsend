@@ -40,7 +40,12 @@ Open `pcsend-app.exe` on both PCs:
 2. Type the code that one PC shows on the other. For a phone, scan the QR code.
 3. Click a device and choose files, or drop files and folders on it. Its square fills up while they are sent.
 
-Closing the window keeps your devices connected. Use the icon next to the clock to open it again, or to quit and disconnect. A notification tells you when something arrived, and can show it in its folder.
+Closing the window quits pcsend and disconnects your devices. Two settings change that, and both are off at first. Open them with the gear:
+
+- **Minimize to tray** keeps pcsend open next to the clock when you close or minimize it. Click its icon to open it again, or right-click it to quit.
+- **Start with Windows** opens pcsend when you sign in, minimized or next to the clock.
+
+A notification tells you when something arrived, and can show it in its folder.
 
 To only send from a PC, turn off **Receive files** in settings.
 

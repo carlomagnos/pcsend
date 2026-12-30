@@ -17,6 +17,9 @@ pub struct Settings {
     /// The window does not accept files.
     #[serde(default)]
     pub send_only: bool,
+    /// The window goes next to the clock when it is closed or minimized.
+    #[serde(default)]
+    pub tray: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
