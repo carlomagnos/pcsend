@@ -367,7 +367,7 @@ impl Core {
                 };
                 match phone::Phones::start(&self.config, connected) {
                     Ok(p) => s.phones = Some(p),
-                    Err(_) => problem = Some("Phones can’t connect, because another program uses pcsend’s port".to_string()),
+                    Err(_) => problem = Some("The web page can’t open, because another program uses pcsend’s port".to_string()),
                 }
             }
             let link = s.phones.as_ref().map(|p| p.link.clone());
@@ -456,9 +456,9 @@ impl Core {
             p.busy = false;
             p.tries += 1;
             p.problem = Some(match (e.kind, address) {
-                (Kind::DeviceOffline, None) => "No other PC is showing a code. If one is, type its address below".into(),
+                (Kind::DeviceOffline, None) => "No other app is showing a code. If one is, type its address below".into(),
                 (Kind::DeviceOffline, Some(a)) => format!("Nothing answered at {a}"),
-                (Kind::Pairing, _) if e.message == "wrong code" => "That code isn’t right. Check it on the other PC".into(),
+                (Kind::Pairing, _) if e.message == "wrong code" => "That code isn’t right. Check it in the other app".into(),
                 _ => capital(&e.message),
             });
         });

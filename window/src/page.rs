@@ -359,52 +359,52 @@ impl Maker<'_> {
     fn pairing(&mut self, view: &View) {
         let Some(p) = &view.pairing else { return };
         let (side, w) = (self.side, self.w);
-        let top = self.head("Pair a phone or PC", !view.devices.is_empty());
+        let mut top = self.head("Pair a device", !view.devices.is_empty());
         let wide = w >= 580.0;
         let scan = if wide { (w * 0.34).clamp(190.0, 260.0) } else { (w - 2.0 * side).min(220.0) };
         let digits = p.code.as_deref().map(|c| format!("{} {}", &c[..3], &c[3..])).unwrap_or("––– –––".into());
-
-        let mut y = top;
-        if !p.qr.is_empty() {
-            let at = rect(side, y, scan, scan);
-            self.out.shapes.push(Shape::Qr { at, rows: p.qr.clone() });
-            y = self.link(side, at.bottom() + 6.0, "QR code doesn’t work? Try this", Act::Help);
-            if let Some(link) = p.link.as_ref().filter(|_| self.page.help) {
-                let how = format!("On the phone, open {link} in the browser and type the code {digits}.");
-                y = self.paragraph(side, y + 2.0, scan, &how, Style::Text, Color::Ink);
-            }
-        }
-        let left = y;
-        let (x, room, mut y) =
-            if wide { (side + scan + 40.0, w - 2.0 * side - scan - 40.0, top) } else { (side, w - 2.0 * side, y + 20.0) };
         if let Some(files) = &view.pending {
-            y = self.paragraph(x, y, room, &format!("{files}. Pair a device to send."), Style::Strong, Color::Ink) + 18.0;
+            let text = format!("{files}. Pair a device to send.");
+            top = self.paragraph(side, top, w - 2.0 * side, &text, Style::Strong, Color::Ink) + 18.0;
         }
         if view.setup.firewall == Some(false) && !view.setup.busy {
-            y = self.paragraph(x, y, room, BLOCKED, Style::Strong, Color::Ink) + 10.0;
-            self.button(rect(x, y, self.button_width("Try again"), 34.0), "Try again", Act::Allow);
-            y += 54.0;
+            top = self.paragraph(side, top, w - 2.0 * side, BLOCKED, Style::Strong, Color::Ink) + 10.0;
+            self.button(rect(side, top, self.button_width("Try again"), 34.0), "Try again", Act::Allow);
+            top += 54.0;
         }
+
+        let mut left = top;
         if !p.qr.is_empty() {
-            y = self.paragraph(x, y, room, "Phone", Style::Strong, Color::Ink);
-            y = self.paragraph(x, y + 2.0, room, "Scan the QR code with the camera. It connects by itself.", Style::Text, Color::Second);
-            self.out.shapes.push(Shape::Fill { at: rect(x, y + 16.0, room, 1.0), radius: 0.0, color: Color::Line });
-            y += 32.0;
+            let room = if wide { scan } else { w - 2.0 * side };
+            let y = self.paragraph(side, top, room, "Web", Style::Strong, Color::Ink);
+            let y = self.paragraph(side, y + 2.0, room, "Scan it to open pcsend in a browser.", Style::Text, Color::Second);
+            let at = rect(side, y + 12.0, scan, scan);
+            self.out.shapes.push(Shape::Qr { at, rows: p.qr.clone() });
+            left = self.link(side, at.bottom() + 6.0, "QR code doesn’t work? Try this", Act::Help);
+            if let Some(link) = p.link.as_ref().filter(|_| self.page.help) {
+                let how = format!("Open {link} in a browser and type the code {digits}.");
+                left = self.paragraph(side, left + 2.0, room, &how, Style::Text, Color::Ink);
+            }
+            if !wide {
+                self.out.shapes.push(Shape::Fill { at: rect(side, left + 16.0, room, 1.0), radius: 0.0, color: Color::Line });
+                left += 32.0;
+            }
         }
-        y = self.paragraph(x, y, room, "PC", Style::Strong, Color::Ink);
-        y = self.paragraph(x, y + 2.0, room, "Open pcsend on the other PC and type this there:", Style::Text, Color::Second);
+        let (x, room, y) = if wide { (side + scan + 40.0, w - 2.0 * side - scan - 40.0, top) } else { (side, w - 2.0 * side, left) };
+        let y = self.paragraph(x, y, room, "App", Style::Strong, Color::Ink);
+        let mut y = self.paragraph(x, y + 2.0, room, "Open pcsend on the other device and type this there:", Style::Text, Color::Second);
         self.out.text(rect(x, y, room, 62.0), digits, Style::Code, Color::Ink);
         y += 62.0;
         let until = if p.code.is_some() { format!("New code in {}:{:02}", p.left / 60, p.left % 60) } else { "No code right now".into() };
         y = self.paragraph(x, y, room, &until, Style::Text, Color::Second);
-        y = self.paragraph(x, y + 18.0, room, "Or type the other PC’s code here", Style::Text, Color::Ink) + 8.0;
+        y = self.paragraph(x, y + 18.0, room, "Or type the other app’s code here", Style::Text, Color::Ink) + 8.0;
         y = self.slots(x, y, room, p.busy);
-        let say = if p.busy { Some("Looking for the other PC") } else { p.problem.as_deref() };
+        let say = if p.busy { Some("Looking for the other app") } else { p.problem.as_deref() };
         if let Some(text) = say {
             y = self.paragraph(x, y + 8.0, room, text, Style::Strong, Color::Ink);
         }
         y = match self.page.by_address {
-            false => self.link(x, y + 4.0, "Can’t find the other PC?", Act::ByAddress),
+            false => self.link(x, y + 4.0, "Can’t find the other app?", Act::ByAddress),
             true => self.address(x, y + 10.0, room),
         };
         self.out.height = y.max(left) + 18.0;
@@ -431,7 +431,7 @@ impl Maker<'_> {
     }
 
     fn address(&mut self, x: f32, y: f32, room: f32) -> f32 {
-        let y = self.paragraph(x, y, room, "Address of the other PC, such as 192.168.1.20", Style::Text, Color::Second) + 6.0;
+        let y = self.paragraph(x, y, room, "Address of the other device, such as 192.168.1.20", Style::Text, Color::Second) + 6.0;
         let at = rect(x, y, room.min(260.0), 38.0);
         let on = self.page.focus == Some(Act::Address);
         let (width, color) = if on { (2.0, Color::Ink) } else { (1.0, Color::Edge) };

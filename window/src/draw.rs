@@ -446,7 +446,7 @@ mod tests {
             ("four-narrow", &four, &filled, Theme::Light, (340, 700), 1.0),
             ("drag", &two, &dragging, Theme::Light, (680, 500), 1.0),
             ("one-keyboard", &one, &keys, Theme::Light, (680, 500), 1.0),
-            ("pair", &start, &plain, Theme::Light, (680, 500), 1.0),
+            ("pair", &start, &plain, Theme::Light, (680, 460), 1.0),
             ("pair-help-dark", &start, &typing, Theme::Dark, (680, 560), 1.0),
             ("pair-narrow", &start, &typing, Theme::Light, (340, 800), 1.0),
             ("settings", &one, &settings, Theme::Light, (680, 500), 1.0),
